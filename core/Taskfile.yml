@@ -1,0 +1,7 @@
+version: '3'
+
+tasks:
+  proto-gen:
+   desc: Genereate .pb.go file from .proto
+   cmds:
+    - protoc -I=. --go_out=. --go_opt=module=github.com/sentinal-mesh-team/sentinel-mesh/core protocol/packet.proto

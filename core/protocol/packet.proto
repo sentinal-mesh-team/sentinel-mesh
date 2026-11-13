@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package sentinelmesh;
+
+option go_package = "github.com/sentinal-mesh-team/sentinel-mesh/core/protocol/pb";
+
+enum MessageType {
+    MESSAGE_TYPE_UNSPECIFIED = 0;
+    MESSAGE_TYPE_TEXT = 1;
+    MESSAGE_TYPE_LOCATION = 2;
+}
+
+message Packet {
+    bytes id = 1;
+
+    string source = 2;
+    string destination = 3;
+    repeated string peers = 4;
+
+    uint32 ttl = 5;
+
+    MessageType type = 6;
+
+    bytes payload = 7;
+}
