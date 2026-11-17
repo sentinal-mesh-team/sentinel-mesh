@@ -16,26 +16,27 @@ type Packet struct {
 	packetType    PacketType
 }
 
-func (p *Packet) GetRecipient() NodeID {
+func (p Packet) GetRecipient() NodeID {
 	return p.recipient
 }
 
-func (p *Packet) GetSender() NodeID {
+func (p Packet) GetSender() NodeID {
 	return p.sender
 }
-func (p *Packet) GetText() string {
+func (p Packet) GetText() string {
 	return p.text
 }
-func (p *Packet) GetID() PacketID {
+func (p Packet) GetID() PacketID {
 	return p.id
 }
-func (p *Packet) GetAckedPacketID() PacketID {
+func (p Packet) GetAckedPacketID() PacketID {
 	return p.aсkedPacketID
 }
-func (p *Packet) GetPacketType() PacketType {
+func (p Packet) GetPacketType() PacketType {
 	return p.packetType
 }
-func NewDataPacket(id PacketID, sender NodeID, recipient NodeID, text string) Packet {
+func NewDataPacket(sender NodeID, recipient NodeID, text string) Packet {
+	id := GeneratePacketID()
 	return Packet{
 		id:            id,
 		aсkedPacketID: PacketID{},
@@ -46,7 +47,8 @@ func NewDataPacket(id PacketID, sender NodeID, recipient NodeID, text string) Pa
 	}
 }
 
-func NewAckPacket(id PacketID, sender NodeID, recipient NodeID, aсkedID PacketID) Packet {
+func NewAckPacket(sender NodeID, recipient NodeID, aсkedID PacketID) Packet {
+	id := GeneratePacketID()
 	return Packet{
 		id:            id,
 		aсkedPacketID: aсkedID,

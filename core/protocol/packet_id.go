@@ -1,30 +1,13 @@
 package protocol
 
-import (
-	"crypto/rand"
-	"encoding/hex"
-)
+import "github.com/sentinal-mesh-team/sentinel-mesh/core/shared"
 
 type PacketID [16]byte
 
-func GeneratePacketID() (PacketID, error) {
-	packetID := PacketID{}
-	_, err := rand.Read(packetID[:])
-	if err != nil {
-		return PacketID{}, err
-	}
-	return packetID, err
-}
-func ParsePacketID(id string) (PacketID, error) {
-	if len(id) != 32 {
-		return PacketID{}, ErrInvalidLen
-	}
+func GeneratePacketID() PacketID {
+	id := PacketID{}
 
-	byteID, err := hex.DecodeString(id)
-	if err != nil {
-		return PacketID{}, err
-	}
-	packetID := PacketID{}
-	copy(packetID[:], byteID)
-	return packetID, nil
+	data, _ := shared.GenerateID(len(id))
+	copy(id[:], data)
+	return id
 }
