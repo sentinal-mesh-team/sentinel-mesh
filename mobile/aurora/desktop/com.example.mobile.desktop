@@ -1,0 +1,14 @@
+# This file will be recreated at the next build. To avoid this, delete this line.
+
+[Desktop Entry]
+Type=Application
+Name=mobile
+Comment=A new Flutter project.
+Icon=com.example.mobile
+Exec=/usr/bin/com.example.mobile
+X-Nemo-Application-Type=silica-qt5
+
+[X-Application]
+Permissions=UserDirs;DeviceInfo;RemovableMedia
+OrganizationName=com.example
+ApplicationName=mobile
