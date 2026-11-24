@@ -1,5 +1,3 @@
-# This file will be recreated at the next build. To avoid this, delete this line.
-
 # CMAKE_SYSTEM_PROCESSOR - CPU architecture name (armv7l, aarch64, x86_64)
 # CMAKE_BUILD_TYPE       - Build mode (debug, profile, release)
 
@@ -40,3 +38,9 @@ foreach(ICONS_SIZE 86x86 108x108 128x128 172x172)
             RENAME ${BINARY_NAME}.png
             DESTINATION ${ICONS_INSTALL_ROOT_DIR}/${ICONS_SIZE}/apps/)
 endforeach(ICONS_SIZE)
+
+# Install Go Core shared library
+install(
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/native/libsentinel_core.so
+    DESTINATION ${PACKAGE_INSTALL_DIR}/lib
+)

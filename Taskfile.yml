@@ -1,0 +1,71 @@
+
+version: '3'
+
+tasks:
+  doctor:
+    desc: Check Go, Flutter-Aurora, Aurora SDK and ARMv7hl target
+    cmds:
+      - bash scripts/aurora-doctor.sh
+
+  core:test:
+    desc: Run Go Core tests
+    dir: core
+    cmds:
+      - go test ./...
+
+  core:check:
+    desc: Check Go formatting and run go vet
+    dir: core
+    cmds:
+      - bash ../scripts/check-go.sh
+
+  core:build:host:
+    desc: Build a host shared library for local FFI development
+    dir: core
+    cmds:
+      - mkdir -p ../.build/sentinel/host
+      - CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o ../.build/sentinel/host/libsentinel_core.so ./bridge
+
+  core:ffi:test:host:
+    desc: Build the host library and test the real Dart FFI bridge
+    cmds:
+      - task: core:build:host
+      - bash scripts/test-host-ffi.sh
+
+  core:build:aurora:
+    desc: Build and verify libsentinel_core.so for Aurora ARMv7hl
+    cmds:
+      - bash scripts/build-aurora-core.sh
+
+  core:smoke:aurora:
+    desc: Load the ARMv7hl library and create a SQLite database in SDK emulation
+    cmds:
+      - bash scripts/smoke-aurora-core.sh
+
+  mobile:build:aurora:
+    desc: Package the verified ARMv7hl core into a Flutter Aurora RPM
+    cmds:
+      - bash scripts/build-aurora-mobile.sh
+
+  build:aurora:
+    desc: Build the Go core and Flutter Aurora RPM
+    cmds:
+      - task: core:build:aurora
+      - task: core:smoke:aurora
+      - task: mobile:build:aurora
+      - bash scripts/aurora-build-state.sh record
+
+  run:aurora:
+    desc: Rebuild Aurora RPM only when inputs changed, then install and launch
+    cmds:
+      - bash scripts/run-aurora.sh quick
+
+  run:aurora:built:
+    desc: Install and launch the existing Aurora RPM without rebuilding
+    cmds:
+      - bash scripts/run-aurora.sh built
+
+  clean:
+    desc: Remove only Sentinel build artifacts and the staged Aurora library
+    cmds:
+      - bash scripts/clean-generated.sh

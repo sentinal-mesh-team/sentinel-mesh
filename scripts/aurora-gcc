@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CALLER_DIR="$PWD"
+
+args=()
+
+for arg in "$@"; do
+    if [[ "$arg" != -* && -f "$arg" ]]; then
+        args+=("$(realpath "$arg")")
+    else
+        args+=("$arg")
+    fi
+done
+
+cd "$ROOT/mobile"
+
+exec "$HOME/AuroraOS/bin/sfdk" build-shell gcc "${args[@]}"

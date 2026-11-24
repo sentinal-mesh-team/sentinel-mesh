@@ -1,0 +1,31 @@
+name: Aurora ARMv7hl package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: [self-hosted, linux, aurora-sdk, armv7hl]
+    env:
+      AURORA_SDK: ${{ vars.AURORA_SDK }}
+      AURORA_TARGET: ${{ vars.AURORA_TARGET }}
+      FLUTTER_AURORA: ${{ vars.FLUTTER_AURORA }}
+      AURORA_PUB_MODE: ${{ vars.AURORA_PUB_MODE || 'online' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check SDK and tools
+        run: task doctor
+      - name: Test Go
+        run: |
+          task core:check
+          task core:test
+      - name: Build and verify ARMv7hl RPM
+        run: task build:aurora
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-mesh-aurora-armv7hl
+          path: .build/sentinel/aurora/artifacts/*.armv7hl.rpm
+          if-no-files-found: error

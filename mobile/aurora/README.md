@@ -1,6 +1,7 @@
 # Нативная оболочка ОС Аврора
 
-Целевой SDK: **Flutter-Aurora 3.41.4 / Dart 3.11**, ОС Аврора 5.2.1.
+Проверенный SDK: **Flutter-Aurora 3.41.4 / Dart 3.11**, Aurora SDK 5.2.1,
+ARMv7hl. Полный процесс сборки описан в [docs/build.md](../../docs/build.md).
 
 `bash tool/aurora.sh prepare` создаёт CMake, main.cpp, desktop, иконки и RPM spec
 официальной командой `flutter-aurora create --platforms=aurora`, в отдельной
@@ -13,18 +14,17 @@ embedder, линковка, сгенерированные плагины и RPM
 старой версии или выдавать непроверенный CMake за готовую оболочку нельзя.
 
 ```bash
-export FLUTTER_AURORA=/path/to/flutter_aurora/bin/flutter
-bash tool/aurora.sh doctor
-bash tool/aurora.sh build --debug --target-platform=aurora-arm64
-bash tool/aurora.sh run -d DEVICE_ID
+# из корня репозитория
+task doctor
+task build:aurora
 ```
 
 Скрипт `build`/`run` автоматически выполняет `prepare` при первом запуске.
 Нативная сборка требует установленный **Aurora SDK (BT)** или Platform SDK.
 Настройте путь в Flutter-Aurora согласно официальной документации.
 
-На машине разработки этого изменения Aurora SDK отсутствовал; RPM и запуск на
-ОС Аврора не проверены. `aurora/CMakeLists.txt` появится после первого `prepare`.
+ARMv7hl RPM собран и проверен в SDK, включая библиотеку Go внутри пакета.
+Установка и запуск на физическом устройстве пока не проверены.
 
 Источники:
 

@@ -2,14 +2,14 @@ import 'material.dart';
 import '../domain/models/identity.dart';
 
 class ContentWidth extends StatelessWidget {
-  const ContentWidth({super.key, required this.child});
+  const ContentWidth({super.key, required this.child, this.maxWidth = 680});
   final Widget child;
+  final double maxWidth;
   @override
   Widget build(BuildContext context) => Align(
     alignment: Alignment.topCenter,
-    heightFactor: 1,
     child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 680),
+      constraints: BoxConstraints(maxWidth: maxWidth),
       child: child,
     ),
   );

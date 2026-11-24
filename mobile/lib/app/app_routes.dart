@@ -1,37 +1,26 @@
-import '../presentation/material.dart';
-import '../presentation/widgets.dart';
-import '../domain/models/identity.dart';
-import '../domain/models/location.dart';
-import '../features/chats/presentation/chat_screen.dart';
+import 'package:go_router/go_router.dart';
+
 import '../features/map/presentation/map_screen.dart';
-import 'app_dependencies.dart';
+import '../features/network/presentation/network_screen.dart';
+import '../features/offline_maps/presentation/offline_maps_screen.dart';
+import '../features/settings/presentation/settings_screen.dart';
+import 'app_shell.dart';
 
-Future<void> openChat(BuildContext context, Participant participant) async {
-  try {
-    await AppScope.of(context).chats.open(participant);
-    if (!context.mounted) {
-      return;
-    }
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => ChatScreen(participant: participant),
-        settings: RouteSettings(name: '/chats/${participant.id.value}'),
-      ),
-    );
-  } catch (_) {
-    if (context.mounted) {
-      showMessage(context, 'Не удалось открыть чат');
-    }
-  }
-}
-
-void openPoint(BuildContext context, GeoPoint point) =>
-    Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('Местоположение из сообщения')),
-          body: ContentWidth(child: MapScreen(historicalPoint: point)),
+final appRouter = GoRouter(
+  initialLocation: '/map',
+  routes: [
+    ShellRoute(
+      builder: (context, state, child) =>
+          AppShell(path: state.uri.path, child: child),
+      routes: [
+        GoRoute(path: '/map', builder: (_, _) => const MapScreen()),
+        GoRoute(
+          path: '/offline-maps',
+          builder: (_, _) => const OfflineMapsScreen(),
         ),
-        settings: RouteSettings(name: '/points/${point.id}'),
-      ),
-    );
+        GoRoute(path: '/network', builder: (_, _) => const NetworkScreen()),
+        GoRoute(path: '/settings', builder: (_, _) => const SettingsScreen()),
+      ],
+    ),
+  ],
+);

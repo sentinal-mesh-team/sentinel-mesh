@@ -1,40 +1,47 @@
-import 'dart:async';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../presentation/material.dart';
+import '../domain/models/app_settings.dart';
 import 'app_dependencies.dart';
-import 'app_shell.dart';
+import 'app_routes.dart';
+import 'providers.dart';
 import 'theme/app_theme.dart';
 
-class MyApp extends StatefulWidget {
+class MyApp extends StatelessWidget {
   const MyApp({super.key, this.dependencies});
   final AppDependencies? dependencies;
+
   @override
-  State<MyApp> createState() => _MyAppState();
+  Widget build(BuildContext context) => ProviderScope(
+    overrides: [
+      if (dependencies != null)
+        appDependenciesProvider.overrideWithValue(dependencies!),
+    ],
+    child: const _AppView(),
+  );
 }
 
-class _MyAppState extends State<MyApp> {
-  late final AppDependencies services =
-      widget.dependencies ?? AppDependencies.demo();
+class _AppView extends ConsumerWidget {
+  const _AppView();
   @override
-  void dispose() {
-    if (widget.dependencies == null) {
-      unawaited(services.dispose());
-    }
-    super.dispose();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final mode = ref
+        .watch(settingsProvider)
+        .maybeWhen(
+          data: (settings) => switch (settings.themeMode) {
+            AppThemeMode.system => ThemeMode.system,
+            AppThemeMode.light => ThemeMode.light,
+            AppThemeMode.dark => ThemeMode.dark,
+          },
+          orElse: () => ThemeMode.system,
+        );
+    return MaterialApp.router(
+      title: 'Sentinel Mesh',
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.light,
+      darkTheme: AppTheme.dark,
+      themeMode: mode,
+      routerConfig: appRouter,
+    );
   }
-
-  @override
-  Widget build(BuildContext context) => AppScope(
-    services: services,
-    child: ValueListenableBuilder<ThemeMode>(
-      valueListenable: services.themeMode,
-      builder: (context, mode, _) => MaterialApp(
-        title: 'Sentinel Mesh',
-        debugShowCheckedModeBanner: false,
-        theme: AppTheme.light,
-        darkTheme: AppTheme.dark,
-        themeMode: mode,
-        home: const AppShell(),
-      ),
-    ),
-  );
 }

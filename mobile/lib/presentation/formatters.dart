@@ -1,5 +1,4 @@
 import '../domain/models/identity.dart';
-import '../domain/models/chat.dart';
 
 String timeLabel(DateTime time) =>
     '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
@@ -39,9 +38,4 @@ String reachabilityLabel(Reachability value) => switch (value) {
   Reachability.mesh => 'Обнаружен через mesh',
   Reachability.stale => 'Давно не обнаружен',
   Reachability.unknown => 'Связь пока не обнаружена',
-};
-String deliveryLabel(DeliveryStatus status) => switch (status) {
-  DeliveryStatus.queued => 'в очереди',
-  DeliveryStatus.delivered => 'доставлено',
-  DeliveryStatus.received => 'получено',
 };

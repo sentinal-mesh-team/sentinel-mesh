@@ -1,0 +1,14 @@
+# This file will be recreated at the next build. To avoid this, delete this line.
+
+[Desktop Entry]
+Type=Application
+Name=mobile
+Comment=Sentinel Mesh — интерфейс автономной mesh-связи для Android и ОС Аврора.
+Icon=ru.sentinelmesh.mobile
+Exec=/usr/bin/ru.sentinelmesh.mobile
+X-Nemo-Application-Type=silica-qt5
+
+[X-Application]
+Permissions=UserDirs;DeviceInfo;RemovableMedia
+OrganizationName=ru.sentinelmesh
+ApplicationName=mobile

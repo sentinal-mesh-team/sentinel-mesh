@@ -5,3 +5,8 @@ tasks:
    desc: Genereate .pb.go file from .proto
    cmds:
     - protoc -I=. --go_out=. --go_opt=module=github.com/sentinal-mesh-team/sentinel-mesh/core protocol/packet.proto
+
+  build-so:
+    desc: Build so library
+    cmds:
+      - CGO_ENABLED=1 go build -buildmode=c-shared -o libsentinel_core.so ./bridge

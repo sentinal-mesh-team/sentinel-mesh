@@ -39,9 +39,23 @@ if [[ ! -f aurora/CMakeLists.txt ]]; then
 fi
 if [[ "$action" == prepare ]]; then exit 0; fi
 
-"$aurora_flutter" pub get
+pub_mode=${AURORA_PUB_MODE:-online}
+case "$pub_mode" in
+  online) "$aurora_flutter" pub get ;;
+  offline) "$aurora_flutter" pub get --offline ;;
+  skip)
+    if [[ ! -s .dart_tool/package_config.json ]]; then
+      printf '%s\n' 'AURORA_PUB_MODE=skip requires an existing .dart_tool/package_config.json.' >&2
+      exit 1
+    fi
+    ;;
+  *)
+    printf '%s\n' 'AURORA_PUB_MODE must be online, offline, or skip.' >&2
+    exit 2
+    ;;
+esac
 case "$action" in
-  build) "$aurora_flutter" build aurora "$@" ;;
+  build) "$aurora_flutter" build aurora --no-pub "$@" ;;
   run) "$aurora_flutter" run "$@" ;;
   test) "$aurora_flutter" test "$@" ;;
   analyze) "$aurora_flutter" analyze "$@" ;;
