@@ -6,7 +6,11 @@ package main
 import "C"
 
 import (
+	"context"
+	"encoding/hex"
+	"errors"
 	"sync"
+	"unsafe"
 
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/repository"
 )
@@ -37,6 +41,10 @@ func initialize(path string) int {
 	if err != nil {
 		return 3
 	}
+	if _, err := db.EnsureLocalProfile(context.Background()); err != nil {
+		db.Close()
+		return 3
+	}
 
 	database = db
 	return 0
@@ -58,6 +66,65 @@ func shutdown() int {
 	}
 	database = nil
 	return 0
+}
+
+// GetLocalProfile returns allocated UTF-8 strings. The caller owns both and
+// must release them with FreeCString. Outputs are nil on every failure.
+//
+//export GetLocalProfile
+func GetLocalProfile(id, name **C.char) C.int {
+	if id == nil || name == nil {
+		return 1
+	}
+	*id, *name = nil, nil
+	if id == name {
+		return 1
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if database == nil {
+		return 2
+	}
+	profile, err := database.LocalProfile(context.Background())
+	if err != nil {
+		return 4
+	}
+	*id = C.CString(hex.EncodeToString(profile.ID[:]))
+	if *id == nil {
+		return 5
+	}
+	*name = C.CString(profile.Name)
+	if *name == nil {
+		C.free(unsafe.Pointer(*id))
+		*id = nil
+		return 5
+	}
+	return 0
+}
+
+//export UpdateLocalName
+func UpdateLocalName(name *C.char) C.int {
+	if name == nil {
+		return 1
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if database == nil {
+		return 2
+	}
+	_, err := database.UpdateLocalName(context.Background(), C.GoString(name))
+	if errors.Is(err, repository.ErrInvalidName) {
+		return 3
+	}
+	if err != nil {
+		return 4
+	}
+	return 0
+}
+
+//export FreeCString
+func FreeCString(value *C.char) {
+	C.free(unsafe.Pointer(value))
 }
 
 func main() {}

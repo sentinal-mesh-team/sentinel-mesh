@@ -1,7 +1,7 @@
+import '../../../domain/models/location_fix.dart';
 import '../../../domain/models/offline_area.dart';
 import '../../../domain/models/tracking.dart';
 import '../../../presentation/material.dart';
-import '../../../domain/models/location.dart';
 
 /// Географическая сцена не зависит от конкретного картографического пакета.
 final class MapScene {
@@ -13,7 +13,7 @@ final class MapScene {
     this.onTap,
     this.onParticipantTap,
   });
-  final GeoPoint ownPoint;
+  final LocationFix? ownPoint;
   final List<TrackedParticipant> participants;
   final GeoBounds? selection;
   final (double, double)? firstCorner;

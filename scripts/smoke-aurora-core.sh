@@ -15,4 +15,4 @@ output="$root/.build/sentinel/aurora/smoke/$mode"
 (cd "$root/mobile" && "$sfdk" engine exec /bin/sh \
   "$root/scripts/smoke-aurora-core-in-engine.sh" \
   "$root" "$target" "$output" "$library")
-echo "SDK-emulated SQLite file: $output/smoke.db"
+echo "SDK-emulated SQLite smoke database: $output/smoke.*.db"

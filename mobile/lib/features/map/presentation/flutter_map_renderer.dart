@@ -13,13 +13,19 @@ final class FlutterMapRenderer implements MapRenderer {
   Widget build(BuildContext context, MapScene scene) {
     final colors = Theme.of(context).colorScheme;
     final selection = scene.selection;
+    final ownPoint = scene.ownPoint;
     return ClipRRect(
       borderRadius: BorderRadius.circular(24),
       child: FlutterMap(
+        key: ValueKey(
+          ownPoint == null
+              ? 'no-position'
+              : '${ownPoint.latitude}:${ownPoint.longitude}:${ownPoint.measuredAt.microsecondsSinceEpoch}',
+        ),
         options: MapOptions(
           initialCenter: LatLng(
-            scene.ownPoint.latitude,
-            scene.ownPoint.longitude,
+            ownPoint?.latitude ?? 61.7893,
+            ownPoint?.longitude ?? 34.3591,
           ),
           initialZoom: 13.5,
           minZoom: 10,
@@ -87,20 +93,18 @@ final class FlutterMapRenderer implements MapRenderer {
           ),
           MarkerLayer(
             markers: [
-              Marker(
-                point: LatLng(
-                  scene.ownPoint.latitude,
-                  scene.ownPoint.longitude,
+              if (ownPoint != null)
+                Marker(
+                  point: LatLng(ownPoint.latitude, ownPoint.longitude),
+                  width: 92,
+                  height: 58,
+                  child: _marker(
+                    context,
+                    'Вы',
+                    colors.primary,
+                    Icons.my_location,
+                  ),
                 ),
-                width: 92,
-                height: 58,
-                child: _marker(
-                  context,
-                  'Вы',
-                  colors.primary,
-                  Icons.my_location,
-                ),
-              ),
               for (final tracked in scene.participants)
                 Marker(
                   point: LatLng(

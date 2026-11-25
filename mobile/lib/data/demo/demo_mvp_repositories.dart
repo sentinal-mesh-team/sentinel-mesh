@@ -3,13 +3,42 @@ import 'dart:async';
 import '../../domain/models/app_settings.dart';
 import '../../domain/models/identity.dart';
 import '../../domain/models/location.dart';
+import '../../domain/models/location_fix.dart';
 import '../../domain/models/network_snapshot.dart';
 import '../../domain/models/offline_area.dart';
 import '../../domain/models/tracking.dart';
+import '../../domain/repositories/location_provider.dart';
 import '../../domain/repositories/network_repository.dart';
 import '../../domain/repositories/offline_maps_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/repositories/tracking_repository.dart';
+
+/// Оставляет существующую демонстрационную точку для обычного Flutter-запуска.
+final class DemoLocationProvider implements LocationProvider {
+  DemoLocationProvider(GeoPoint point)
+    : _fix = LocationFix(
+        latitude: point.latitude,
+        longitude: point.longitude,
+        accuracyMeters: point.accuracyMeters,
+        measuredAt: point.measuredAt,
+        isDemo: true,
+      );
+
+  final LocationFix _fix;
+
+  @override
+  Future<bool> isAvailable() async => true;
+  @override
+  Future<LocationAccess> checkPermission() async => LocationAccess.granted;
+  @override
+  Future<LocationAccess> requestPermission() async => LocationAccess.granted;
+  @override
+  Future<LocationFix> getCurrentPosition() async => _fix;
+  @override
+  Stream<LocationFix> watchPositions() => Stream.value(_fix);
+  @override
+  Future<void> stop() async {}
+}
 
 final class DemoTrackingRepository implements TrackingRepository {
   DemoTrackingRepository(DateTime now) {

@@ -37,26 +37,23 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final tracking = ref.watch(trackingProvider).asData?.value;
     final offline = ref.watch(offlineMapsProvider).asData?.value;
     return AdaptiveMapPage(
       title: 'Офлайн-карты',
       subtitle:
           'ДЕМО · выберите два противоположных угла. Тайлы не скачиваются.',
-      map: tracking == null
-          ? const Center(child: CircularProgressIndicator())
-          : ref
-                .watch(mapRendererProvider)
-                .build(
-                  context,
-                  MapScene(
-                    ownPoint: tracking.ownPoint,
-                    participants: const [],
-                    selection: bounds,
-                    firstCorner: firstCorner,
-                    onTap: select,
-                  ),
-                ),
+      map: ref
+          .watch(mapRendererProvider)
+          .build(
+            context,
+            MapScene(
+              ownPoint: null,
+              participants: const [],
+              selection: bounds,
+              firstCorner: firstCorner,
+              onTap: select,
+            ),
+          ),
       details: [
         SurfaceCard(
           child: Column(

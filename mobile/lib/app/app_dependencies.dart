@@ -1,4 +1,5 @@
 import '../data/demo/demo_mvp_repositories.dart';
+import '../domain/repositories/location_provider.dart';
 import '../domain/repositories/network_repository.dart';
 import '../domain/repositories/offline_maps_repository.dart';
 import '../domain/repositories/settings_repository.dart';
@@ -10,6 +11,7 @@ import '../features/map/presentation/map_renderer.dart';
 final class AppDependencies {
   AppDependencies({
     required this.tracking,
+    required this.location,
     required this.network,
     required this.offlineMaps,
     required this.settings,
@@ -17,8 +19,10 @@ final class AppDependencies {
     Future<void> Function()? dispose,
   }) : _dispose = dispose;
 
-  factory AppDependencies.demo() {
+  factory AppDependencies.demo({LocationProvider? location}) {
     final tracking = DemoTrackingRepository(DateTime.now());
+    final selectedLocation =
+        location ?? DemoLocationProvider(tracking.snapshot.ownPoint);
     final network = DemoNetworkRepository(
       tracking.snapshot.participants.map((entry) => entry.participant).toList(),
     );
@@ -26,11 +30,13 @@ final class AppDependencies {
     final settings = DemoSettingsRepository();
     return AppDependencies(
       tracking: tracking,
+      location: selectedLocation,
       network: network,
       offlineMaps: offlineMaps,
       settings: settings,
       mapRenderer: const FlutterMapRenderer(),
       dispose: () async {
+        await selectedLocation.stop();
         await network.dispose();
         await offlineMaps.dispose();
         await settings.dispose();
@@ -39,6 +45,7 @@ final class AppDependencies {
   }
 
   final TrackingRepository tracking;
+  final LocationProvider location;
   final NetworkRepository network;
   final OfflineMapsRepository offlineMaps;
   final SettingsRepository settings;

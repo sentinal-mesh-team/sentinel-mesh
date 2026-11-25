@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/providers.dart';
+import '../../../domain/models/location_fix.dart';
 import '../../../domain/models/tracking.dart';
+import '../../../domain/repositories/location_provider.dart';
 import '../../../presentation/adaptive_layout.dart';
 import '../../../presentation/formatters.dart';
 import '../../../presentation/material.dart';
@@ -21,17 +23,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   Widget build(BuildContext context) {
     final data = ref.watch(trackingProvider).asData?.value;
     if (data == null) return const Center(child: CircularProgressIndicator());
-    final settings = ref.watch(settingsProvider).asData?.value;
+    final location = ref.watch(currentLocationProvider);
+    final ownPoint = location.asData?.value;
     final now = DateTime.now();
     return AdaptiveMapPage(
       title: 'Карта',
-      subtitle: 'Участники mesh-сети · демонстрационные координаты',
+      subtitle: 'Участники сети · демонстрационные координаты',
       map: ref
           .watch(mapRendererProvider)
           .build(
             context,
             MapScene(
-              ownPoint: data.ownPoint,
+              ownPoint: ownPoint,
               participants: data.participants,
               onParticipantTap: (entry) => setState(() => selected = entry),
             ),
@@ -39,24 +42,30 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       details: [
         StatusBanner(
           icon: Icons.info_outline_rounded,
-          text: settings?.locationEnabled == false
-              ? 'Геолокация выключена в демо-настройках. Точки остаются учебными.'
-              : 'ДЕМО · карта и координаты локальные; GPS и mesh пока не подключены.',
+          text: ownPoint?.isDemo == true
+              ? 'ДЕМО · положение устройства, участники и схема карты.'
+              : 'ДЕМО · участники и схема карты. Положение устройства определяется отдельно.',
         ),
         const SectionTitle('Моё положение'),
-        SurfaceCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Вы', style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 4),
-              Text(data.ownPoint.coordinates),
-              Text(
-                'Точность ±${data.ownPoint.accuracyMeters.round()} м · ${ageLabel(data.ownPoint.measuredAt, now)}',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
+        location.when(
+          skipLoadingOnRefresh: false,
+          loading: () => const SurfaceCard(
+            child: Text('Определяем местоположение устройства…'),
           ),
+          error: (error, _) => SurfaceCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(_locationMessage(error)),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => ref.invalidate(currentLocationProvider),
+                  child: const Text('Повторить'),
+                ),
+              ],
+            ),
+          ),
+          data: (point) => _ownPositionCard(context, point, now),
         ),
         if (selected != null) ...[
           const SectionTitle('Выбранный участник'),
@@ -71,6 +80,43 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       ],
     );
   }
+
+  Widget _ownPositionCard(
+    BuildContext context,
+    LocationFix point,
+    DateTime now,
+  ) => SurfaceCard(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Вы', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text(point.coordinates),
+        Text(
+          'Точность ±${point.accuracyMeters.round()} м · ${ageLabel(point.measuredAt, now)}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        TextButton(
+          onPressed: () => ref.invalidate(currentLocationProvider),
+          child: const Text('Обновить положение'),
+        ),
+      ],
+    ),
+  );
+
+  String _locationMessage(Object error) => switch (error) {
+    LocationException(failure: LocationFailure.disabledInApp) =>
+      'Геолокация выключена в настройках приложения.',
+    LocationException(failure: LocationFailure.disabled) =>
+      'Геолокация выключена в настройках устройства.',
+    LocationException(failure: LocationFailure.denied) =>
+      'Доступ к местоположению не предоставлен.',
+    LocationException(failure: LocationFailure.deniedForever) =>
+      'Доступ к местоположению заблокирован. Разрешите его в настройках устройства.',
+    LocationException(failure: LocationFailure.noFix) =>
+      'Координаты пока не получены. Проверьте приём сигнала и повторите запрос.',
+    _ => 'Не удалось получить координаты устройства.',
+  };
 
   Widget _participantCard(
     BuildContext context,

@@ -36,6 +36,11 @@ func Open(path string) (*Database, error) {
 		db.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
+	db.SetMaxOpenConns(1)
+	if err := migrate(context.Background(), db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
 
 	return &Database{db: db}, nil
 }

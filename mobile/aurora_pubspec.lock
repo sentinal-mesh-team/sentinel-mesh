@@ -145,7 +145,7 @@ packages:
     upstream_version_for_aurora: null
     version: "1.2.0"
   dbus:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: dbus
       sha256: a48d5da28e89bd02196e80d81ed8d7954923d00a0f4a68cc20b575038f023383
@@ -243,6 +243,51 @@ packages:
     source: hosted
     upstream_version_for_aurora: null
     version: "4.1.0"
+  geoclue_aurora:
+    dependency: transitive
+    description:
+      name: geoclue_aurora
+      sha256: e43f92936a6b02efbd9fb124d28474cb2d3c037fe79ed8a7ed3363debfd07a70
+      url: "https://sdk-repo.omprussia.ru/sdk/flutter/pub/"
+    source: hosted
+    upstream_version_for_aurora: null
+    version: "0.4.0"
+  geoclue_platform_interface:
+    dependency: transitive
+    description:
+      name: geoclue_platform_interface
+      sha256: fdec1ab7704dd388865d4c2f1278e6dacf7768162d00ac4de904e9127bacdab1
+      url: "https://sdk-repo.omprussia.ru/sdk/flutter/pub/"
+    source: hosted
+    upstream_version_for_aurora: null
+    version: "0.1.0"
+  geolocator:
+    dependency: "direct main"
+    description:
+      name: geolocator
+      sha256: "51dcd48552bf84a9e970e442ed9a84167b9c92ddeedc10bbdf711d74df6719f0"
+      url: "https://sdk-repo.omprussia.ru/sdk/flutter/pub/"
+    source: hosted
+    upstream_version_for_aurora: "14.0.2"
+    version: "14.0.2+1"
+  geolocator_aurora:
+    dependency: transitive
+    description:
+      name: geolocator_aurora
+      sha256: dbc6d67157cd3107c3366b28219d361c4ac1208eeec1b36c63213fb2205fbb7e
+      url: "https://sdk-repo.omprussia.ru/sdk/flutter/pub/"
+    source: hosted
+    upstream_version_for_aurora: null
+    version: "1.4.0"
+  geolocator_platform_interface:
+    dependency: transitive
+    description:
+      name: geolocator_platform_interface
+      sha256: "4a26d20904305d3800a7874cda74bfbda00d3d88cb612676e7b4f07dae93f2a0"
+      url: "https://sdk-repo.omprussia.ru/sdk/flutter/pub/"
+    source: hosted
+    upstream_version_for_aurora: null
+    version: "4.2.6"
   glob:
     dependency: transitive
     description:

@@ -48,7 +48,7 @@ void main() {
 
     await tester.tap(find.text('Настройки'));
     await tester.pumpAndSettle();
-    expect(find.text('Имя устройства'), findsOneWidget);
+    expect(find.textContaining('Go Core не подключён'), findsOneWidget);
     await tester.drag(find.byType(ListView).last, const Offset(0, -500));
     await tester.pumpAndSettle();
     expect(find.text('Оформление'), findsOneWidget);

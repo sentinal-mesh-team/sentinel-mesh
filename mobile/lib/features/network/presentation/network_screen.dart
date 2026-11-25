@@ -12,11 +12,48 @@ class NetworkScreen extends ConsumerWidget {
     final state = ref.watch(networkProvider).asData?.value;
     if (state == null) return const Center(child: CircularProgressIndicator());
     final repository = ref.read(networkRepositoryProvider);
+    final profile = ref.watch(localProfileProvider);
     final discovered = state.connected ? state.discovered : const [];
     return AdaptiveDetailsPage(
       title: 'Сеть',
       subtitle: 'Демо-управление. Bluetooth и Go Engine пока не подключены.',
       primary: [
+        const SectionTitle('Этот узел'),
+        profile.when(
+          loading: () => const SurfaceCard(
+            child: Center(child: CircularProgressIndicator()),
+          ),
+          error: (error, _) => SurfaceCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Не удалось загрузить локальный профиль'),
+                TextButton(
+                  onPressed: () => ref.invalidate(localProfileProvider),
+                  child: const Text('Повторить'),
+                ),
+              ],
+            ),
+          ),
+          data: (value) => SurfaceCard(
+            child: value == null
+                ? const Text(
+                    'Локальный профиль недоступен: Go Core не подключён в этом демо-запуске.',
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        value.name,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 4),
+                      const Text('NodeID'),
+                      SelectableText(value.id.value),
+                    ],
+                  ),
+          ),
+        ),
         SurfaceCard(
           padding: EdgeInsets.zero,
           child: Column(
