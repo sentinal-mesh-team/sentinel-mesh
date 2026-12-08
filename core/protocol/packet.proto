@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package sentinel.mesh.protocol.v1;
+
+option go_package = "github.com/sentinal-mesh-team/sentinel-mesh/core/protocol/wirepb;wirepb";
+
+enum PacketType {
+  PACKET_TYPE_UNSPECIFIED = 0;
+  PACKET_TYPE_HELLO = 1;
+  PACKET_TYPE_DATA = 2;
+  PACKET_TYPE_ACK = 3;
+  PACKET_TYPE_TOPOLOGY = 4;
+}
+
+message Packet {
+  uint32 version = 1;
+  bytes packet_id = 2;            // 16 random bytes
+  bytes origin_node_id = 3;       // 32 bytes, never zero
+  bytes destination_node_id = 4;  // 32 bytes, zero for direct HELLO/TOPOLOGY
+  PacketType type = 5;
+  uint32 hop_limit = 6;
+  oneof body {
+    Hello hello = 7;
+    Data data = 8;
+    Ack ack = 9;
+    Topology topology = 10;
+  }
+}
+
+// NodeID and protocol version are in the Packet header.
+message Hello { string name = 1; }
+
+// Sender and recipient are in the Packet header.
+message Data {
+  bytes message_id = 1;            // 16 random bytes
+  int64 created_at_unix_ms = 2;
+  string text = 3;
+}
+
+// Acknowledges the DATA message_id, not a transport delivery.
+message Ack { bytes message_id = 1; }
+
+// Reserved envelope for future topology announcements; not interpreted in M1.2.
+message Topology { bytes announcement = 1; }

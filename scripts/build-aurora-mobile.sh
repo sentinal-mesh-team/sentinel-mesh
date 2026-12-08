@@ -47,6 +47,14 @@ bash "$root/scripts/verify-aurora-core.sh" \
   "$check_dir/usr/share/ru.sentinelmesh.mobile/lib/libsentinel_core.so"
 artifact_dir="$root/.build/sentinel/aurora/artifacts"
 mkdir -p "$artifact_dir"
+archive_dir="$artifact_dir/archive"
+mkdir -p "$archive_dir"
+shopt -s nullglob
+for previous_rpm in "$artifact_dir"/*.armv7hl.rpm; do
+  previous_hash=$(sha256sum "$previous_rpm" | cut -d' ' -f1)
+  mv -- "$previous_rpm" "$archive_dir/$previous_hash-$(basename -- "$previous_rpm")"
+done
+shopt -u nullglob
 cp -- "$rpm" "$artifact_dir/"
 file "$artifact_dir/$(basename -- "$rpm")"
 echo "Verified RPM: $artifact_dir/$(basename -- "$rpm")"

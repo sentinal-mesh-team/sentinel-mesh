@@ -24,11 +24,11 @@ final class FlutterMapRenderer implements MapRenderer {
         ),
         options: MapOptions(
           initialCenter: LatLng(
-            ownPoint?.latitude ?? 61.7893,
-            ownPoint?.longitude ?? 34.3591,
+            ownPoint?.latitude ?? 0,
+            ownPoint?.longitude ?? 0,
           ),
-          initialZoom: 13.5,
-          minZoom: 10,
+          initialZoom: ownPoint == null ? 2 : 13.5,
+          minZoom: 1,
           maxZoom: 17,
           onTap: (_, point) =>
               scene.onTap?.call(point.latitude, point.longitude),
@@ -37,24 +37,6 @@ final class FlutterMapRenderer implements MapRenderer {
           ColoredBox(color: colors.surfaceContainerHighest),
           PolygonLayer(
             polygons: [
-              Polygon(
-                points: const [
-                  LatLng(61.775, 34.325),
-                  LatLng(61.812, 34.338),
-                  LatLng(61.813, 34.390),
-                  LatLng(61.777, 34.401),
-                ],
-                color: const Color(0xFFB9D9C3),
-              ),
-              Polygon(
-                points: const [
-                  LatLng(61.775, 34.325),
-                  LatLng(61.790, 34.320),
-                  LatLng(61.794, 34.342),
-                  LatLng(61.779, 34.348),
-                ],
-                color: const Color(0xFFABC9E9),
-              ),
               if (selection != null)
                 Polygon(
                   points: [
@@ -67,28 +49,6 @@ final class FlutterMapRenderer implements MapRenderer {
                   borderColor: colors.primary,
                   borderStrokeWidth: 3,
                 ),
-            ],
-          ),
-          PolylineLayer(
-            polylines: [
-              for (final line in const [
-                [
-                  LatLng(61.775, 34.350),
-                  LatLng(61.789, 34.357),
-                  LatLng(61.810, 34.380),
-                ],
-                [
-                  LatLng(61.786, 34.325),
-                  LatLng(61.790, 34.355),
-                  LatLng(61.785, 34.397),
-                ],
-                [
-                  LatLng(61.803, 34.335),
-                  LatLng(61.796, 34.370),
-                  LatLng(61.800, 34.393),
-                ],
-              ])
-                Polyline(points: line, color: Colors.white, strokeWidth: 5),
             ],
           ),
           MarkerLayer(
@@ -134,7 +94,7 @@ final class FlutterMapRenderer implements MapRenderer {
                 ),
             ],
           ),
-          const Positioned(left: 12, bottom: 12, child: _DemoBadge()),
+          const Positioned(left: 12, bottom: 12, child: _MapBadge()),
         ],
       ),
     );
@@ -168,8 +128,8 @@ final class FlutterMapRenderer implements MapRenderer {
   );
 }
 
-class _DemoBadge extends StatelessWidget {
-  const _DemoBadge();
+class _MapBadge extends StatelessWidget {
+  const _MapBadge();
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
@@ -178,7 +138,7 @@ class _DemoBadge extends StatelessWidget {
     ),
     child: const Padding(
       padding: EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      child: Text('ДЕМО · схема без тайлов'),
+      child: Text('Карта без подложки'),
     ),
   );
 }

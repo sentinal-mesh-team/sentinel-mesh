@@ -1,19 +1,19 @@
 import 'dart:async';
 
-import '../../domain/models/app_settings.dart';
-import '../../domain/models/identity.dart';
-import '../../domain/models/location.dart';
-import '../../domain/models/location_fix.dart';
-import '../../domain/models/network_snapshot.dart';
-import '../../domain/models/offline_area.dart';
-import '../../domain/models/tracking.dart';
-import '../../domain/repositories/location_provider.dart';
-import '../../domain/repositories/network_repository.dart';
-import '../../domain/repositories/offline_maps_repository.dart';
-import '../../domain/repositories/settings_repository.dart';
-import '../../domain/repositories/tracking_repository.dart';
+import 'package:mobile/domain/models/app_settings.dart';
+import 'package:mobile/domain/models/identity.dart';
+import 'package:mobile/domain/models/location.dart';
+import 'package:mobile/domain/models/location_fix.dart';
+import 'package:mobile/domain/models/network_snapshot.dart';
+import 'package:mobile/domain/models/offline_area.dart';
+import 'package:mobile/domain/models/tracking.dart';
+import 'package:mobile/domain/repositories/location_provider.dart';
+import 'package:mobile/domain/repositories/network_repository.dart';
+import 'package:mobile/domain/repositories/offline_maps_repository.dart';
+import 'package:mobile/domain/repositories/settings_repository.dart';
+import 'package:mobile/domain/repositories/tracking_repository.dart';
 
-/// Оставляет существующую демонстрационную точку для обычного Flutter-запуска.
+/// Изолированная фикстура для тестов; production DI её не использует.
 final class DemoLocationProvider implements LocationProvider {
   DemoLocationProvider(GeoPoint point)
     : _fix = LocationFix(
@@ -21,7 +21,6 @@ final class DemoLocationProvider implements LocationProvider {
         longitude: point.longitude,
         accuracyMeters: point.accuracyMeters,
         measuredAt: point.measuredAt,
-        isDemo: true,
       );
 
   final LocationFix _fix;
@@ -164,7 +163,7 @@ final class DemoOfflineMapsRepository implements OfflineMapsRepository {
   }
 
   @override
-  Future<void> downloadDemo(GeoBounds bounds) async {
+  Future<void> download(GeoBounds bounds) async {
     if (_state.progress != null) {
       throw StateError('Демонстрационная загрузка уже идёт');
     }
@@ -189,9 +188,8 @@ final class DemoOfflineMapsRepository implements OfflineMapsRepository {
             id: name,
             name: name,
             bounds: bounds,
-            bytes: bounds.estimatedBytes,
+            bytes: 0,
             savedAt: DateTime.now(),
-            demo: true,
           ),
         ],
       ),

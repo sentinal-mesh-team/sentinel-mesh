@@ -9,9 +9,12 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sentinal-mesh-team/sentinel-mesh/core/identity"
 )
 
-type NodeID [32]byte
+// NodeID remains an alias for callers of the existing profile API.
+type NodeID = identity.NodeID
 
 var ErrInvalidName = errors.New("invalid profile name")
 

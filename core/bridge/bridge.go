@@ -12,12 +12,17 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/sentinal-mesh-team/sentinel-mesh/core/node"
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/repository"
+	ffitransport "github.com/sentinal-mesh-team/sentinel-mesh/core/transport/ffi"
 )
 
 var (
-	mu       sync.Mutex
-	database *repository.Database
+	mu             sync.Mutex
+	database       *repository.Database
+	network        *node.Engine
+	link           *ffitransport.Adapter
+	networkStarted bool
 )
 
 //export Initialize
@@ -60,6 +65,14 @@ func shutdown() int {
 	defer mu.Unlock()
 	if database == nil {
 		return 0
+	}
+	if network != nil {
+		if err := network.Stop(); err != nil {
+			return 1
+		}
+		network = nil
+		link = nil
+		networkStarted = false
 	}
 	if err := database.Close(); err != nil {
 		return 1

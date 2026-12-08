@@ -8,7 +8,7 @@ final class TrackingSnapshot {
     required List<TrackedParticipant> participants,
   }) : participants = List.unmodifiable(participants);
 
-  final GeoPoint ownPoint;
+  final GeoPoint? ownPoint;
   final List<TrackedParticipant> participants;
 }
 

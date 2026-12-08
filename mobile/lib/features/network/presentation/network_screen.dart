@@ -13,10 +13,10 @@ class NetworkScreen extends ConsumerWidget {
     if (state == null) return const Center(child: CircularProgressIndicator());
     final repository = ref.read(networkRepositoryProvider);
     final profile = ref.watch(localProfileProvider);
-    final discovered = state.connected ? state.discovered : const [];
+    final discovered = state.discovered;
     return AdaptiveDetailsPage(
       title: 'Сеть',
-      subtitle: 'Демо-управление. Bluetooth и Go Engine пока не подключены.',
+      subtitle: 'Состояние локального узла и сетевого транспорта',
       primary: [
         const SectionTitle('Этот узел'),
         profile.when(
@@ -38,7 +38,7 @@ class NetworkScreen extends ConsumerWidget {
           data: (value) => SurfaceCard(
             child: value == null
                 ? const Text(
-                    'Локальный профиль недоступен: Go Core не подключён в этом демо-запуске.',
+                    'Локальный профиль недоступен: Go Core не подключён.',
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -60,30 +60,48 @@ class NetworkScreen extends ConsumerWidget {
             children: [
               SwitchListTile(
                 secondary: const Icon(Icons.hub_rounded),
-                title: Text(state.enabled ? 'Mesh включён' : 'Mesh выключен'),
+                title: Text(
+                  state.enabled
+                      ? 'Mesh включён'
+                      : state.available
+                      ? 'Mesh выключен'
+                      : 'Mesh недоступен',
+                ),
                 subtitle: Text(
-                  state.connected
-                      ? 'Демо-подключение активно'
-                      : 'Демо-подключение остановлено',
+                  state.available
+                      ? 'Управление сетевым транспортом'
+                      : 'Сетевой транспорт пока не подключён',
                 ),
                 value: state.enabled,
-                onChanged: (value) =>
-                    runUiAction(context, () => repository.setEnabled(value)),
+                onChanged: state.available
+                    ? (value) => runUiAction(
+                        context,
+                        () => repository.setEnabled(value),
+                      )
+                    : null,
               ),
               const Divider(height: 1),
               SwitchListTile(
                 secondary: const Icon(Icons.bluetooth_rounded),
                 title: Text(
                   state.bluetoothEnabled
-                      ? 'Bluetooth: включён (демо)'
-                      : 'Bluetooth: выключен (демо)',
+                      ? 'Bluetooth: включён'
+                      : state.available
+                      ? 'Bluetooth: выключен'
+                      : 'Bluetooth: недоступен',
                 ),
-                subtitle: const Text('Системное радио не переключается'),
+                subtitle: Text(
+                  state.available
+                      ? 'Управление Bluetooth'
+                      : 'Управление радио пока не подключено',
+                ),
                 value: state.bluetoothEnabled,
-                onChanged: (value) => runUiAction(
-                  context,
-                  () => repository.setBluetoothEnabled(value),
-                ),
+                onChanged: state.available
+                    ? (value) => runUiAction(
+                        context,
+                        () => repository.setBluetoothEnabled(value),
+                      )
+                    : null,
               ),
             ],
           ),
@@ -92,22 +110,18 @@ class NetworkScreen extends ConsumerWidget {
       secondary: [
         const SectionTitle('Состояние подключения'),
         StatusBanner(
-          icon: state.connected
+          icon: state.transportActive
               ? Icons.check_circle_outline
               : Icons.portable_wifi_off_rounded,
-          text: state.connected
-              ? 'ДЕМО · сеть запущена, участники обнаружены'
-              : state.enabled
-              ? 'ДЕМО · ожидается Bluetooth'
-              : 'ДЕМО · сеть остановлена',
+          text: state.transportActive
+              ? 'Транспорт включён'
+              : state.available
+              ? 'Транспорт выключен'
+              : 'Сеть недоступна: транспорт не реализован',
         ),
         SectionTitle('Обнаруженные участники · ${discovered.length}'),
         if (discovered.isEmpty)
-          const SurfaceCard(
-            child: Text(
-              'Включите демо-сеть и Bluetooth для просмотра участников.',
-            ),
-          )
+          const SurfaceCard(child: Text('Обнаруженных участников нет.'))
         else
           for (final peer in discovered)
             Padding(
@@ -117,7 +131,7 @@ class NetworkScreen extends ConsumerWidget {
                 child: ListTile(
                   leading: PeerAvatar(peer: peer),
                   title: Text(peer.title),
-                  subtitle: Text('ДЕМО · ${peer.id.short}'),
+                  subtitle: Text(peer.id.short),
                 ),
               ),
             ),

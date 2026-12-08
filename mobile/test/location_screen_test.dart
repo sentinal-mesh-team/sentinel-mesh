@@ -14,7 +14,7 @@ void main() {
   ) async {
     _wideView(tester);
     final location = _FakeLocationProvider(access: LocationAccess.denied);
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();
@@ -36,7 +36,7 @@ void main() {
     final location = _FakeLocationProvider(
       error: const LocationException(LocationFailure.noFix),
     );
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();
@@ -56,7 +56,7 @@ void main() {
           ? Future.error(const LocationException(LocationFailure.noFix))
           : nextPosition.future,
     );
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();
@@ -83,7 +83,7 @@ void main() {
   ) async {
     _wideView(tester);
     final location = _FakeLocationProvider(available: false);
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();
@@ -108,7 +108,7 @@ void main() {
         measuredAt: DateTime.now(),
       ),
     );
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();
@@ -132,7 +132,7 @@ void main() {
         measuredAt: DateTime.now(),
       ),
     );
-    final dependencies = AppDependencies.demo(location: location);
+    final dependencies = AppDependencies.production(location: location);
     addTearDown(dependencies.dispose);
     await tester.pumpWidget(MyApp(dependencies: dependencies));
     await tester.pumpAndSettle();

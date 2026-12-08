@@ -28,7 +28,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final now = DateTime.now();
     return AdaptiveMapPage(
       title: 'Карта',
-      subtitle: 'Участники сети · демонстрационные координаты',
+      subtitle: 'Положение устройства и участники сети',
       map: ref
           .watch(mapRendererProvider)
           .build(
@@ -40,11 +40,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             ),
           ),
       details: [
-        StatusBanner(
+        const StatusBanner(
           icon: Icons.info_outline_rounded,
-          text: ownPoint?.isDemo == true
-              ? 'ДЕМО · положение устройства, участники и схема карты.'
-              : 'ДЕМО · участники и схема карты. Положение устройства определяется отдельно.',
+          text:
+              'Картографическая подложка и источник участников пока не подключены.',
         ),
         const SectionTitle('Моё положение'),
         location.when(
@@ -72,6 +71,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           _participantCard(context, selected!, now, highlighted: true),
         ],
         SectionTitle('Участники · ${data.participants.length}'),
+        if (data.participants.isEmpty)
+          const SurfaceCard(
+            child: Text('Участников пока нет. Сеть не подключена.'),
+          ),
         for (final entry in data.participants)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
@@ -115,6 +118,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       'Доступ к местоположению заблокирован. Разрешите его в настройках устройства.',
     LocationException(failure: LocationFailure.noFix) =>
       'Координаты пока не получены. Проверьте приём сигнала и повторите запрос.',
+    LocationException(failure: LocationFailure.unavailable) =>
+      'Геолокация на этой платформе пока не подключена.',
     _ => 'Не удалось получить координаты устройства.',
   };
 

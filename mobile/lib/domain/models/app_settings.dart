@@ -9,7 +9,7 @@ final class AppSettings {
   });
   const AppSettings.defaults()
     : locationEnabled = true,
-      shareCoordinates = true,
+      shareCoordinates = false,
       updateSeconds = 30,
       themeMode = AppThemeMode.system;
 

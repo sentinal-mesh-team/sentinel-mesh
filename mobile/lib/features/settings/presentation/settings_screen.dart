@@ -23,7 +23,7 @@ class SettingsScreen extends ConsumerWidget {
     return AdaptiveDetailsPage(
       title: 'Настройки',
       subtitle:
-          'Профиль хранится в SQLite через Go Core. Остальные настройки — демо.',
+          'Профиль хранится в SQLite; настройки интерфейса действуют до выхода.',
       primary: [
         const SectionTitle('Локальный профиль'),
         profile.when(
@@ -46,7 +46,7 @@ class SettingsScreen extends ConsumerWidget {
             if (value == null) {
               return const SurfaceCard(
                 child: Text(
-                  'Локальный профиль недоступен: Go Core не подключён в этом демо-запуске.',
+                  'Локальный профиль недоступен: Go Core не подключён.',
                 ),
               );
             }
@@ -70,17 +70,16 @@ class SettingsScreen extends ConsumerWidget {
               const Divider(height: 1),
               SwitchListTile(
                 title: const Text('Передавать координаты в mesh'),
-                subtitle: const Text('Демо-переключатель, передачи нет'),
+                subtitle: const Text('Передача координат пока не реализована'),
                 value: settings.shareCoordinates,
-                onChanged: settings.locationEnabled
-                    ? (value) =>
-                          save(settings.copyWith(shareCoordinates: value))
-                    : null,
+                onChanged: null,
               ),
               const Divider(height: 1),
               ListTile(
                 title: const Text('Интервал обновления'),
-                subtitle: const Text('Для будущего адаптера'),
+                subtitle: const Text(
+                  'Постоянное отслеживание пока не реализовано',
+                ),
                 trailing: DropdownButton<int>(
                   value: settings.updateSeconds,
                   items: const [
@@ -88,11 +87,7 @@ class SettingsScreen extends ConsumerWidget {
                     DropdownMenuItem(value: 30, child: Text('30 с')),
                     DropdownMenuItem(value: 60, child: Text('60 с')),
                   ],
-                  onChanged: (value) {
-                    if (value != null) {
-                      save(settings.copyWith(updateSeconds: value));
-                    }
-                  },
+                  onChanged: null,
                 ),
               ),
             ],

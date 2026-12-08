@@ -1,6 +1,8 @@
 import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 import 'package:mobile/core/native_library_loader.dart';
+import 'package:mobile/core/network_bridge.dart';
+import 'package:mobile/core/network_ffi_models.dart';
 
 typedef InitializeNative = Int32 Function(Pointer<Utf8>);
 typedef InitializeDart = int Function(Pointer<Utf8>);
@@ -37,6 +39,8 @@ class GoBridge {
   }
 
   final DynamicLibrary _library;
+  NetworkBridge? _network;
+  NetworkBridge get network => _network ??= NetworkBridge(_library);
 
   late final InitializeDart _initialize;
   late final ShutdownDart _shutdown;
@@ -100,6 +104,10 @@ class GoBridge {
 
   void close() {
     if (_closed) return;
+    if (_network?.state == NetworkEngineState.running) {
+      throw StateError('Stop the network before closing Go Core');
+    }
+    _network?.stopPolling();
     final result = _shutdown();
     if (result != 0) throw StateError('Go Core shutdown failed: $result');
     _closed = true;

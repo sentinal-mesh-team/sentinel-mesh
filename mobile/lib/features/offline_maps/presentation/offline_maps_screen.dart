@@ -40,8 +40,7 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
     final offline = ref.watch(offlineMapsProvider).asData?.value;
     return AdaptiveMapPage(
       title: 'Офлайн-карты',
-      subtitle:
-          'ДЕМО · выберите два противоположных угла. Тайлы не скачиваются.',
+      subtitle: 'Источник офлайн-карт пока не подключён',
       map: ref
           .watch(mapRendererProvider)
           .build(
@@ -67,38 +66,35 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
                     : 'Коснитесь первого угла на карте',
                 style: Theme.of(context).textTheme.titleMedium,
               ),
-              if (bounds != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Условный размер: ~${(bounds!.estimatedBytes / 1048576).toStringAsFixed(1)} МиБ · масштабы 10–14',
-                ),
-                Text(
-                  'Оценка демонстрационная, источник карт не подключён.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+              if (bounds != null && offline?.available != true)
+                const Text('Загрузка выбранной области пока недоступна.'),
               const SizedBox(height: 14),
               FilledButton.icon(
-                onPressed: bounds == null || offline?.progress != null
-                    ? null
-                    : () async {
+                onPressed:
+                    offline?.available == true &&
+                        bounds != null &&
+                        offline?.progress == null
+                    ? () async {
                         final selected = bounds!;
                         await runUiAction(
                           context,
                           () => ref
                               .read(offlineMapsRepositoryProvider)
-                              .downloadDemo(selected),
+                              .download(selected),
                         );
                         if (mounted) setState(() => bounds = null);
-                      },
+                      }
+                    : null,
                 icon: const Icon(Icons.download_rounded),
-                label: const Text('Имитировать загрузку'),
+                label: Text(
+                  offline?.available == true
+                      ? 'Скачать область'
+                      : 'Загрузка недоступна',
+                ),
               ),
               if (offline?.progress != null) ...[
                 const SizedBox(height: 12),
                 LinearProgressIndicator(value: offline!.progress),
-                const SizedBox(height: 6),
-                Text('Демо-загрузка ${(offline.progress! * 100).round()}%'),
               ],
             ],
           ),
@@ -107,8 +103,12 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
         if (offline == null)
           const Center(child: CircularProgressIndicator())
         else if (offline.areas.isEmpty)
-          const SurfaceCard(
-            child: Text('Демо-областей пока нет. Выберите участок на карте.'),
+          SurfaceCard(
+            child: Text(
+              offline.available
+                  ? 'Сохранённых областей пока нет.'
+                  : 'Сохранённых областей нет. Источник карт не подключён.',
+            ),
           )
         else
           for (final area in offline.areas)
@@ -120,17 +120,19 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
                   leading: const Icon(Icons.map_rounded),
                   title: Text(area.name),
                   subtitle: Text(
-                    'ДЕМО · ~${(area.bytes / 1048576).toStringAsFixed(1)} МиБ · без файлов карты',
+                    '~${(area.bytes / 1048576).toStringAsFixed(1)} МиБ',
                   ),
                   trailing: IconButton(
-                    tooltip: 'Удалить демо-область',
+                    tooltip: 'Удалить область',
                     icon: const Icon(Icons.delete_outline_rounded),
-                    onPressed: () => runUiAction(
-                      context,
-                      () => ref
-                          .read(offlineMapsRepositoryProvider)
-                          .delete(area.id),
-                    ),
+                    onPressed: offline.available
+                        ? () => runUiAction(
+                            context,
+                            () => ref
+                                .read(offlineMapsRepositoryProvider)
+                                .delete(area.id),
+                          )
+                        : null,
                   ),
                 ),
               ),

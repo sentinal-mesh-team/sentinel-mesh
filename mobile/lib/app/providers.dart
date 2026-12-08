@@ -19,7 +19,7 @@ import '../features/map/presentation/map_renderer.dart';
 import 'app_dependencies.dart';
 
 final appDependenciesProvider = Provider<AppDependencies>((ref) {
-  final dependencies = AppDependencies.demo(
+  final dependencies = AppDependencies.production(
     location: Platform.operatingSystem == 'aurora'
         ? AuroraLocationProvider()
         : null,

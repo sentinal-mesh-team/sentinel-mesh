@@ -26,6 +26,13 @@ symbols=$(readelf -Ws "$library")
   echo 'Missing Shutdown export.' >&2
   exit 1
 }
+for symbol in NetworkInitialize NetworkStart NetworkStop NetworkEmitEvent \
+  NetworkPollCommand NetworkCommandResult NetworkNeighbors NetworkLastError NetworkFree; do
+  [[ "$symbols" =~ [[:space:]]${symbol}$|[[:space:]]${symbol}[[:space:]] ]] || {
+    echo "Missing ${symbol} export." >&2
+    exit 1
+  }
+done
 dynamic=$(readelf -d "$library")
 [[ "$dynamic" == *NEEDED* ]] || { echo 'Missing dynamic dependencies.' >&2; exit 1; }
 
