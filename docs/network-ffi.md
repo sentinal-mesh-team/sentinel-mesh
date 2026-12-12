@@ -6,8 +6,10 @@
 `repository.Database`, что и профильный FFI. `core/transport/ffi.Adapter`
 реализует существующий `transport.Transport`. Flutter получает типизированный
 API в `GoBridge.network` (`mobile/lib/core/network_bridge.dart`). Это
-подготовленная граница: production UI не запускает Engine, пока нет реального
-BLE-адаптера. Сетевой protobuf обрабатывается только в Go; Dart передаёт
+граница между Engine и платформой. На Aurora при `SENTINEL_NATIVE_CORE=true`
+подключён `AuroraNetworkRepository`; действие включения сети запускает Engine
+и BlueZ-адаптер. M1.3.2 ещё не прошёл аппаратную приёмку. На других
+платформах production-сеть недоступна. Сетевой protobuf обрабатывается только в Go; Dart передаёт
 `Uint8List` полного пакета, не разбирая его поля.
 
 Порядок работы платформенного адаптера:
@@ -23,7 +25,10 @@ BLE-адаптера. Сетевой protobuf обрабатывается то�
    `command.data` платформенному BLE, затем сообщить результат `complete`.
 4. Когда платформенный транспорт собрал полный входящий пакет, вызвать
    `emit(session, Received, data: bytes)`. При разрыве — `Disconnected`.
-   Асинхронный сбой отправки — `SendFailed`. Снимок `neighbors()` отражает
+   Сбой исполнения SEND сообщается через failed `complete`: Go сам создаёт
+   `SendFailed`. Не выдавать второе такое событие для той же ошибки команды;
+   самостоятельные события транспорта требуют отдельного согласованного пути.
+   Снимок `neighbors()` отражает
    только валидные HELLO; `lastError()` сообщает последнюю ошибку Engine и/или
    адаптера.
 5. Вызвать `bridge.network.stop()`, продолжать читать команды до `stop`,
@@ -70,8 +75,10 @@ BLE-адаптера. Сетевой protobuf обрабатывается то�
 Отрицательные коды: `-1` неверные аргументы, `-2` БД/Engine не
 инициализированы, `-3` неверное состояние, `-4` очередь заполнена,
 `-5` устаревший сеанс или команда, `-6` внутренняя ошибка. На пустой
-очереди выходные поля `NetworkPollCommand` обнуляются. При неверных
-указателях они не разыменовываются. Все входные длины проверяются **до**
+очереди выходные поля `NetworkPollCommand` обнуляются. Проверяются NULL,
+совпадающие выходные адреса и согласованность указателей с длинами;
+валидность произвольного ненулевого адреса обеспечивает вызывающий код.
+Все входные длины проверяются **до**
 копирования из C памяти. Выходные `connection`, `data`, `json`, `message`
 принадлежат вызывающему и освобождаются через `NetworkFree`, включая
 ошибочные пути; Dart делает это в `finally`. Входные байты копируются в Go
@@ -101,33 +108,21 @@ polling-вызовом. `Send` возвращает успех после **по
 тайм-аут, установленный его собственным API. `Shutdown` удаляет очереди
 вместе с Engine; повторное открытие БД создаёт новый адаптер.
 
-Пример Dart (схематично, после реализации платформенного BLE):
+## Текущая платформенная интеграция
 
-```dart
-final bridge = GoBridge()..initialize(databasePath);
-bridge.network.initialize();
-final session = bridge.network.start();
-final subscription = bridge.network.watchCommands().listen((command) async {
-  try {
-    switch (command.type) {
-      case TransportCommandType.start: await radio.start();
-      case TransportCommandType.stop: await radio.stop();
-      case TransportCommandType.send:
-        await radio.send(command.connection!, command.data!);
-    }
-    bridge.network.complete(command);
-  } catch (error) {
-    bridge.network.complete(command, error: error.toString());
-  }
-});
-// В callback нативного транспорта:
-bridge.network.emit(session,
-  TransportEvent(TransportEventType.received, ConnectionId(linkId), data: packet));
-// При закрытии: network.stop(); обработать STOP; subscription.cancel();
-// network.stopPolling(); bridge.close().
-```
+Реализация очереди исполнения находится в
+`mobile/lib/data/native/aurora_network_repository.dart`, радио — в
+`aurora_bluez_transport.dart`. `Stream.listen` с async callback сам по себе
+не сериализует исполнение команд. Текущая реализация использует Future-цепочку,
+но общий срок SEND, отмена и повторные действия ещё требуют проверки.
+Тайм-аут ожидания должен сопровождаться предотвращением поздних побочных
+действий; ограничение Go-очереди не отменяет уже считанную платформой работу.
 
-Здесь `radio` — будущий нативный BLE-адаптер. Тестовый транспорт живёт
-только в `mobile/tool/network_ffi_test.dart`. Два независимых Dart процесса
-имеют разные SQLite-профили и через реальный FFI обмениваются HELLO; тест
-не доказывает работу BLE или Aurora-устройства.
+Для M1.3.2 нужно устранить существующий двойной путь SEND-ошибки,
+проверить обработку ошибок polling и освобождение ресурсов после отказа.
+До подтверждения этих критериев интеграция не считается завершённой.
+GATT-схема, MTU и ограничения — в [ble-transport.md](ble-transport.md).
+
+Тестовый транспорт находится в `mobile/tool/network_ffi_test.dart`.
+Два независимых Dart процесса имеют разные SQLite-профили и через реальный
+FFI обмениваются HELLO; тест не доказывает работу BLE или Aurora-устройства.
