@@ -19,7 +19,7 @@ flutter_native_splash:
     icon_background_color: "#101826"
 
 publish_to: 'none'
-version: 1.0.0+5
+version: 1.0.0+6
 
 environment:
   sdk: '>=3.11.0 <4.0.0'
@@ -50,3 +50,7 @@ dev_dependencies:
 # are committed; these tools must not raise the Aurora application's SDK floor.
 flutter:
   uses-material-design: true
+
+aurora:
+  permissions:
+    - Bluetooth

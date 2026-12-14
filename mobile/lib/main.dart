@@ -1,5 +1,6 @@
 import 'app/sentinel_app.dart';
 import 'app/app_dependencies.dart';
+import 'app/native_core_lifetime.dart';
 import 'presentation/material.dart';
 import 'core/database_path_provider.dart';
 import 'core/go_bridge.dart';
@@ -32,9 +33,12 @@ Future<void> main() async {
       disposeNetwork: network?.dispose,
     );
     runApp(
-      _NativeCoreLifetime(
-        bridge: bridge,
-        dependencies: dependencies,
+      NativeCoreLifetime(
+        dependencies: dependencies.dispose,
+        closeBridge: bridge.close,
+        onDisposeError: (error) {
+          debugPrint('Native core dispose failed: $error');
+        },
         child: MyApp(
           dependencies: dependencies,
           localProfileRepository: GoLocalProfileRepository(bridge),
@@ -55,28 +59,4 @@ Future<void> main() async {
       ),
     );
   }
-}
-
-class _NativeCoreLifetime extends StatefulWidget {
-  const _NativeCoreLifetime({
-    required this.bridge,
-    required this.dependencies,
-    required this.child,
-  });
-  final GoBridge bridge;
-  final AppDependencies dependencies;
-  final Widget child;
-  @override
-  State<_NativeCoreLifetime> createState() => _NativeCoreLifetimeState();
-}
-
-class _NativeCoreLifetimeState extends State<_NativeCoreLifetime> {
-  @override
-  void dispose() {
-    widget.dependencies.dispose().then((_) => widget.bridge.close());
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
 }

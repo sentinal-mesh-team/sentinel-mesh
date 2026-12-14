@@ -7,6 +7,19 @@ import '../domain/repositories/tracking_repository.dart';
 import '../features/map/presentation/flutter_map_renderer.dart';
 import '../features/map/presentation/map_renderer.dart';
 
+/// A dispose step failed; the other release steps still ran and every error
+/// stays observable here.
+final class DisposeErrors implements Exception {
+  DisposeErrors(this.errors);
+
+  final List<Object> errors;
+
+  @override
+  String toString() =>
+      'Освобождение зависимостей завершилось с ошибками: '
+      '${errors.join('; ')}';
+}
+
 /// Единственная точка выбора реализаций. Для нативных адаптеров меняется только она.
 final class AppDependencies {
   AppDependencies({
@@ -34,9 +47,24 @@ final class AppDependencies {
       settings: settings,
       mapRenderer: const FlutterMapRenderer(),
       dispose: () async {
-        await selectedLocation.stop();
-        await disposeNetwork?.call();
-        await settings.dispose();
+        final errors = <Object>[];
+        // One failing step must not skip the remaining release work.
+        try {
+          await selectedLocation.stop();
+        } catch (error) {
+          errors.add(error);
+        }
+        try {
+          await disposeNetwork?.call();
+        } catch (error) {
+          errors.add(error);
+        }
+        try {
+          await settings.dispose();
+        } catch (error) {
+          errors.add(error);
+        }
+        if (errors.isNotEmpty) throw DisposeErrors(errors);
       },
     );
   }

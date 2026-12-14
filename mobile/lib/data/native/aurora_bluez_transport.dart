@@ -1,417 +1,1103 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dbus/dbus.dart';
 
+import '../../core/network_client.dart';
 import '../../core/network_ffi_models.dart';
 import 'aurora_bluez_gatt.dart';
 import 'ble_frames.dart';
+import 'ble_transport.dart';
+import 'bluez_client.dart';
+import 'network_diagnostics.dart';
 
-const _bluez = 'org.bluez';
 const _adapterInterface = 'org.bluez.Adapter1';
 const _deviceInterface = 'org.bluez.Device1';
 const _characteristicInterface = 'org.bluez.GattCharacteristic1';
+const _gattManagerInterface = 'org.bluez.GattManager1';
+const _advertisingManagerInterface = 'org.bluez.LEAdvertisingManager1';
+
+/// Common budget of one full packet send; it covers all fragments instead of
+/// restarting for each D-Bus call.
+const sendBudget = Duration(seconds: 8);
+
+/// Reports a failed lifecycle cleanup or a start whose cleanup already
+/// reported problems. [cause] keeps the primary reason and [cleanupErrors]
+/// keeps every release failure so diagnostics are never lost and an
+/// unconfirmed remote release is never reported as success.
+final class BleLifecycleException implements Exception {
+  BleLifecycleException(
+    this.message, {
+    this.cause,
+    this.cleanupErrors = const [],
+  });
+
+  final String message;
+  final Object? cause;
+  final List<Object> cleanupErrors;
+
+  @override
+  String toString() {
+    final parts = [message];
+    final cause = this.cause;
+    if (cause != null) parts.add('reason: $cause');
+    for (final error in cleanupErrors) {
+      parts.add('cleanup: $error');
+    }
+    return parts.join('; ');
+  }
+}
+
+enum _LinkRole { central, peripheral }
+
+/// One physical GATT link. Every new connection — including a reconnect to
+/// the same D-Bus path — receives a fresh sequence number, so stale bytes or
+/// events of the old link can never be attributed to the new one.
+final class _Link {
+  _Link(this.role, this.seq, this.path)
+    : id = ConnectionId(
+        '${role == _LinkRole.central ? 'central' : 'peripheral'}:$seq:$path',
+      );
+
+  final _LinkRole role;
+  final int seq;
+  final String path;
+  final ConnectionId id;
+  final BleFrameAssembler assembler = BleFrameAssembler();
+  DBusObjectPath? peerCharacteristic;
+  int mtu = BleFrames.minAttMtu;
+  bool alive = true;
+}
+
+/// Mutable state of one transport launch; [AuroraBluezTransport._session]
+/// holds the current generation and every async boundary compares against it.
+/// The peer was connected but its GATT database did not expose the Mesh
+/// service/characteristic within the bounded wait: a bounded retry is
+/// scheduled instead of failing the whole local Mesh.
+final class _PeerServicesUnavailable implements Exception {
+  _PeerServicesUnavailable(this.device);
+
+  final DBusObjectPath device;
+
+  @override
+  String toString() => 'GATT сервис соседа не найден (${device.value})';
+}
+
+final class _Session {
+  _Session(this.id, this.launch, this.client);
+
+  /// Session number for diagnostics records.
+  final int id;
+  final TransportLaunch launch;
+  final BluezClient client;
+  DBusObjectPath? adapterPath;
+
+  /// Per-device count of scheduled central connect retries after an
+  /// incomplete GATT resolution; bounded and cancelled by teardown or the
+  /// peer disappearing.
+  final centralRetries = <String, int>{};
+  Timer? centralRetryTimer;
+  Timer? centralRetryGateTimer;
+
+  /// Last device properties seen for a central attempt path (kept bounded:
+  /// one entry per in-flight/retry device).
+  final lastDeviceProperties = <String, Map<String, DBusValue>>{};
+  final List<MeshBluezObject> objects = <MeshBluezObject>[];
+
+  /// D-Bus calls already sent to BlueZ that may still be awaiting a reply.
+  /// Teardown waits for their settlement before releasing by final flags, so
+  /// a late success is still unregistered.
+  final Set<Future<void>> pendingRemote = <Future<void>>{};
+
+  /// Bytes of every peripheral notification actually emitted, bounded to the
+  /// recent history; the observable notify boundary of the transport.
+  final notifyLog = <Uint8List>[];
+
+  MeshGattCharacteristic? characteristic;
+  bool applicationRegistered = false;
+  bool advertisementRegistered = false;
+  bool discovering = false;
+  bool tornDown = false;
+  StreamSubscription<BluezSignal>? signals;
+  Future<void>? teardownFuture;
+  final List<Object> cleanupErrors = <Object>[];
+  final List<_Link> links = <_Link>[];
+
+  /// Generation of the running automatic connect attempt, with the device
+  /// path it targets; a gone or disconnected peer invalidates it.
+  int? centralAttempt;
+  DBusObjectPath? centralAttemptPath;
+}
+
+final class _TransportAborted implements Exception {
+  const _TransportAborted();
+
+  @override
+  String toString() => 'BLE transport operation aborted';
+}
 
 /// Aurora-specific BlueZ transport. Each physical GATT link has its own ID;
 /// the NodeID is learned only when Go decodes the opaque HELLO packet.
-final class AuroraBluezTransport {
-  AuroraBluezTransport(this.onEvent);
+final class AuroraBluezTransport implements BleTransport {
+  AuroraBluezTransport({
+    required BleEventSink onEvent,
+    BluezClient? client,
+    NetworkClock clock = const SystemNetworkClock(),
+  }) : _onEvent = onEvent,
+       _externalClient = client,
+       _clock = clock;
 
-  final Future<void> Function(TransportEvent) onEvent;
-  DBusClient? _bus;
-  DBusRemoteObjectManager? _manager;
-  DBusObjectPath? _adapterPath;
-  StreamSubscription<DBusSignal>? _signals;
-  MeshGattRoot? _root;
-  MeshGattService? _service;
-  MeshGattCharacteristic? _characteristic;
-  MeshAdvertisement? _advertisement;
-  DBusObjectPath? _centralDevice;
-  DBusObjectPath? _centralCharacteristic;
-  String? _peripheralDevice;
-  final _centralAssembler = BleFrameAssembler();
-  final _peripheralAssembler = BleFrameAssembler();
-  bool _started = false;
-  bool _connecting = false;
-  bool _applicationRegistered = false;
-  bool _advertisementRegistered = false;
-  bool _discovering = false;
-  int _generation = 0;
-  int _peripheralMtu = 23;
+  final BleEventSink _onEvent;
+  final NetworkClock _clock;
+  final BluezClient? _externalClient;
+  BluezClient? _client;
+  _Session? _session;
+  int _linkSeq = 0;
+  bool _probeAllowed = true;
+  Future<void>? _notifyGate;
+  Future<void>? _activeStop;
+  int _connectSeq = 0;
+  final _diagnostics = <String>[];
+  var _sessionSeq = 0;
 
-  static ConnectionId centralId(DBusObjectPath path) =>
-      ConnectionId('central:${path.value}');
-  static ConnectionId peripheralId(String path) =>
-      ConnectionId('peripheral:$path');
+  /// Holds or releases peripheral notifications. Tests use it to keep the
+  /// notify emission pending and observe its timeout and cancellation.
+  void holdPeripheralNotifies(Future<void>? gate) => _notifyGate = gate;
 
-  Future<DBusObjectPath> _findAdapter() async {
-    final bus = _bus ??= DBusClient.system();
-    final manager = _manager ??= DBusRemoteObjectManager(
-      bus,
-      name: _bluez,
-      path: DBusObjectPath('/'),
+  /// Whether power probing is prohibited. Exposed for regression tests on
+  /// the concrete class.
+  bool get probeProhibited => !_probeAllowed;
+
+  @override
+  List<String> get diagnostics => List.unmodifiable(_diagnostics);
+
+  /// Writes one diagnostics record into the device-side file sink (see
+  /// [NetworkDiagnostics]) and keeps the in-memory copy for the getter.
+  void _logDiagnostics(String message, {String? link, Object? error}) {
+    _diagnostics.add(
+      error == null ? message : '$message: $error',
     );
-    final objects = await manager.getManagedObjects().timeout(
-      const Duration(seconds: 8),
+    if (_diagnostics.length > 256) {
+      _diagnostics.removeRange(0, _diagnostics.length - 256);
+    }
+    NetworkDiagnostics.log(
+      'transport',
+      session: _session == null ? null : '${_session!.id}',
+      link: link,
+      error: error ?? message,
     );
+  }
+
+  /// Lifecycle record of the repository-visible transport stage.
+  void _logStage(String stage, {String? link, Object? error}) {
+    NetworkDiagnostics.log(
+      stage,
+      session: _session == null ? null : '${_session!.id}',
+      link: link,
+      error: error,
+    );
+  }
+
+  /// Number of link objects the current generation still holds. Exposed for
+  /// reconnect-cycle regression tests on the concrete class.
+  int get heldLinks => _session?.links.length ?? 0;
+
+  BluezClient get _bus => _client ??= _externalClient ?? SystemBluezClient();
+
+  /// Events leave only through the launch that produced them, only while the
+  /// session is the current generation. Disconnected events are allowed after
+  /// the link died: they describe the end of that link.
+  void _emit(
+    _Session session,
+    _Link link,
+    TransportEvent event, {
+    bool requireLiveLink = true,
+  }) {
+    if (session != _session ||
+        session.tornDown ||
+        !session.launch.active ||
+        (requireLiveLink && !link.alive)) {
+      return;
+    }
+    _onEvent(session.launch, event);
+  }
+
+  void _checkCurrent(_Session session) {
+    if (session != _session || session.tornDown || !session.launch.active) {
+      throw const _TransportAborted();
+    }
+  }
+
+  bool _attemptCurrent(_Session session, int attempt, DBusObjectPath device) =>
+      _isCurrent(session) &&
+      session.centralAttempt == attempt &&
+      session.centralAttemptPath == device;
+
+  /// Retires a link, reports its Disconnected while the session is still
+  /// current and removes the object, so reconnect cycles cannot accumulate
+  /// dead link state.
+  void _retireLink(_Session session, _Link link) {
+    if (!link.alive) return;
+    link.alive = false;
+    link.assembler.reset();
+    _emit(
+      session,
+      link,
+      TransportEvent(TransportEventType.disconnected, link.id),
+      requireLiveLink: false,
+    );
+    session.links.remove(link);
+  }
+
+  @override
+  Future<bool> isPowered() async {
+    // Capture the concrete client owner once: a late continuation must never
+    // obtain a fresh client through the lazy getter after a stop or dispose.
+    final client = _probeClient();
+    final path = await _findAdapter(client);
+    _checkProbe(client);
+    final value = await client.getProperty(path, _adapterInterface, 'Powered');
+    _checkProbe(client);
+    return value.asBoolean();
+  }
+
+  @override
+  Future<void> setPowered(bool value) async {
+    final client = _probeClient();
+    final path = await _findAdapter(client);
+    _checkProbe(client);
+    await client.setProperty(
+      path,
+      _adapterInterface,
+      'Powered',
+      DBusBoolean(value),
+    );
+    _checkProbe(client);
+  }
+
+  /// The one client this probe operation owns from its start. It is recorded
+  /// in the transport, so a concurrent stop invalidates it by identity; the
+  /// lazy getter is not consulted again after async boundaries.
+  BluezClient _probeClient() {
+    if (!_probeAllowed) {
+      throw StateError('Power probing is prohibited after repository dispose');
+    }
+    return _client ??= _externalClient ?? SystemBluezClient();
+  }
+
+  void _checkProbe(BluezClient client) {
+    if (!_probeAllowed || !identical(_client, client)) {
+      throw StateError('Power probe cancelled: transport stopped or disposed');
+    }
+  }
+
+  @override
+  void prohibitProbe() {
+    _probeAllowed = false;
+  }
+
+  Future<DBusObjectPath> _findAdapter(BluezClient client) async {
+    final objects = await client.getManagedObjects();
     for (final entry in objects.entries) {
-      if (entry.value.containsKey(_adapterInterface) &&
-          entry.value.containsKey('org.bluez.GattManager1') &&
-          entry.value.containsKey('org.bluez.LEAdvertisingManager1')) {
-        return _adapterPath = entry.key;
+      final interfaces = entry.value.keys.toSet();
+      if (interfaces.contains(_adapterInterface) &&
+          interfaces.contains(_gattManagerInterface) &&
+          interfaces.contains(_advertisingManagerInterface)) {
+        return entry.key;
       }
     }
     throw StateError('Адаптер Aurora не поддерживает BLE GATT и рекламу');
   }
 
-  Future<bool> isPowered() async {
-    final path = _adapterPath ?? await _findAdapter();
-    final object = DBusRemoteObject(_bus!, name: _bluez, path: path);
-    return (await object.getProperty(_adapterInterface, 'Powered')).asBoolean();
-  }
-
-  Future<void> setPowered(bool value) async {
-    final path = _adapterPath ?? await _findAdapter();
-    final object = DBusRemoteObject(_bus!, name: _bluez, path: path);
-    await object
-        .setProperty(_adapterInterface, 'Powered', DBusBoolean(value))
-        .timeout(const Duration(seconds: 8));
-  }
-
-  Future<void> start() async {
-    if (_started) return;
-    final generation = ++_generation;
+  @override
+  Future<void> start(TransportLaunch launch) async {
+    if (_session != null) throw StateError('BLE transport already started');
+    final client = _bus;
+    final session = _Session(++_sessionSeq, launch, client);
+    _session = session;
     try {
-      final adapter = await _findAdapter();
-      if (!await isPowered()) {
+      final adapterPath = await _findAdapter(client);
+      _checkCurrent(session);
+      session.adapterPath = adapterPath;
+      final powered = await client.getProperty(
+        adapterPath,
+        _adapterInterface,
+        'Powered',
+      );
+      _checkCurrent(session);
+      if (!powered.asBoolean()) {
         throw StateError('Bluetooth выключен в настройках устройства');
       }
-      final bus = _bus!;
-      _root = MeshGattRoot();
-      _service = MeshGattService();
-      _characteristic = MeshGattCharacteristic(
+
+      final root = MeshGattRoot();
+      final service = MeshGattService();
+      final characteristic = MeshGattCharacteristic(
         onWrite: (device, frame, mtu) =>
-            _receivePeripheral(generation, device, frame, mtu),
+            _receivePeripheral(session, device, frame, mtu),
         onNotifyChanged: (enabled) {
-          if (!enabled) _disconnectPeripheral(generation);
+          if (!enabled) _peripheralNotifyGone(session);
+        },
+        onNotify: (bytes) async {
+          // A test may hold the peripheral notification to observe its
+          // timeout and cancellation.
+          final gate = _notifyGate;
+          if (gate != null) await gate;
+          session.notifyLog.add(bytes);
+          if (session.notifyLog.length > 128) {
+            session.notifyLog.removeAt(0);
+          }
+          final char = session.characteristic;
+          if (char != null) {
+            await char.emitPropertiesChanged(
+              _characteristicInterface,
+              changedProperties: {'Value': DBusArray.byte(bytes)},
+            );
+          }
         },
       );
-      _advertisement = MeshAdvertisement();
-      await bus.registerObject(_root!);
-      await bus.registerObject(_service!);
-      await bus.registerObject(_characteristic!);
-      await bus.registerObject(_advertisement!);
-      await _call(adapter, 'org.bluez.GattManager1', 'RegisterApplication', [
-        DBusObjectPath(meshRootPath),
-        DBusDict.stringVariant({}),
-      ]);
-      _applicationRegistered = true;
-      await _call(
-        adapter,
-        'org.bluez.LEAdvertisingManager1',
-        'RegisterAdvertisement',
-        [DBusObjectPath(meshAdvertisementPath), DBusDict.stringVariant({})],
-      );
-      _advertisementRegistered = true;
-      _started = true;
-      _signals = _manager!.signals.listen((signal) {
-        unawaited(_onSignal(generation, signal));
-      });
-      await _call(adapter, _adapterInterface, 'SetDiscoveryFilter', [
-        DBusDict.stringVariant({
-          'UUIDs': DBusArray.string([meshServiceUuid]),
-          'Transport': DBusString('le'),
-        }),
-      ]);
-      await _call(adapter, _adapterInterface, 'StartDiscovery', []);
-      _discovering = true;
-      final objects = await _manager!.getManagedObjects();
-      for (final entry in objects.entries) {
-        _considerDevice(generation, entry.key, entry.value[_deviceInterface]);
+      final advertisement = MeshAdvertisement();
+      session.characteristic = characteristic;
+      for (final object in [root, service, characteristic, advertisement]) {
+        session.objects.add(object);
+        await _trackRemote(session, client.registerObject(object));
+        _checkCurrent(session);
       }
-    } catch (_) {
-      await stop();
+      await _acquireRemote(
+        session,
+        client.callMethod(
+          adapterPath,
+          _gattManagerInterface,
+          'RegisterApplication',
+          [DBusObjectPath(meshRootPath), DBusDict.stringVariant({})],
+        ),
+        getClaim: (s) => s.applicationRegistered,
+        setClaim: (s, value) => s.applicationRegistered = value,
+        name: 'RegisterApplication',
+      );
+      await _acquireRemote(
+        session,
+        client.callMethod(
+          adapterPath,
+          _advertisingManagerInterface,
+          'RegisterAdvertisement',
+          [DBusObjectPath(meshAdvertisementPath), DBusDict.stringVariant({})],
+        ),
+        getClaim: (s) => s.advertisementRegistered,
+        setClaim: (s, value) => s.advertisementRegistered = value,
+        name: 'RegisterAdvertisement',
+      );
+
+      session.signals = client.signals.listen(
+        (signal) => _onSignal(session, signal),
+      );
+      await _trackRemote(
+        session,
+        client.callMethod(
+          adapterPath,
+          _adapterInterface,
+          'SetDiscoveryFilter',
+          [
+            DBusDict.stringVariant({
+              'UUIDs': DBusArray.string([meshServiceUuid]),
+              'Transport': DBusString('le'),
+            }),
+          ],
+        ),
+      );
+      _checkCurrent(session);
+      await _acquireRemote(
+        session,
+        client.callMethod(adapterPath, _adapterInterface, 'StartDiscovery', []),
+        getClaim: (s) => s.discovering,
+        setClaim: (s, value) => s.discovering = value,
+        name: 'StartDiscovery',
+      );
+
+      final objects = await client.getManagedObjects();
+      for (final entry in objects.entries) {
+        _considerDevice(session, entry.key, entry.value[_deviceInterface]);
+      }
+    } catch (cause) {
+      await _teardown(session);
+      if (session != _session) {
+        // A concurrent stop already reported this session's cleanup.
+        rethrow;
+      }
+      _session = null;
+      if (session.cleanupErrors.isEmpty) rethrow;
+      throw BleLifecycleException(
+        'BLE start failed and its cleanup reported errors',
+        cause: cause,
+        cleanupErrors: session.cleanupErrors,
+      );
+    }
+  }
+
+  /// Tracks a remote call that was already sent: teardown waits for its
+  /// settlement and then releases by the final registration flags.
+  Future<void> _trackRemote(_Session session, Future<void> work) {
+    final settled = work.catchError((Object _) {});
+    session.pendingRemote.add(settled);
+    unawaited(
+      settled.whenComplete(() => session.pendingRemote.remove(settled)),
+    );
+    return work;
+  }
+
+  /// Acquires a remote resource. The claim is recorded before the call, so
+  /// teardown releases by the final flag even when the reply settles after
+  /// the flag check. A plain failure withdraws the claim; a timeout keeps it
+  /// (the system result is indefinite — the release is still attempted) and
+  /// stays visible in diagnostics.
+  Future<void> _acquireRemote(
+    _Session session,
+    Future<void> work, {
+    required bool Function(_Session session) getClaim,
+    required void Function(_Session session, bool value) setClaim,
+    required String name,
+  }) async {
+    setClaim(session, true);
+    _logStage('$name.begin', link: _adapterLink(session));
+    try {
+      await _trackRemote(session, work);
+      _checkCurrent(session);
+      _logStage('$name.ok', link: _adapterLink(session));
+    } on TimeoutException {
+      // The reply timeout does not prove the system call failed: the
+      // release is still attempted and the indefinite result stays visible.
+      _logDiagnostics(
+        '$name timed out: the release will still be attempted',
+        error: 'result indefinite',
+      );
+      rethrow;
+    } catch (error) {
+      setClaim(session, false);
+      _logStage('$name.fail', link: _adapterLink(session), error: error);
       rethrow;
     }
   }
 
-  Future<void> _call(
-    DBusObjectPath path,
-    String interface,
-    String method,
-    List<DBusValue> values,
-  ) async {
-    await _bus!
-        .callMethod(
-          destination: _bluez,
-          path: path,
-          interface: interface,
-          name: method,
-          values: values,
-          replySignature: DBusSignature(''),
-        )
-        .timeout(const Duration(seconds: 8));
+  /// Stable diagnostics link tag of the session adapter (null outside a
+  /// start attempt).
+  String? _adapterLink(_Session session) => session.adapterPath?.value;
+
+  @override
+  Future<void> stop() {
+    // Concurrent callers await one cleanup; after it settles a sequential
+    // caller starts a fresh attempt.
+    return _activeStop ??= _doStop().whenComplete(() => _activeStop = null);
   }
 
-  bool _current(int generation) => _started && generation == _generation;
-
-  Future<void> _onSignal(int generation, DBusSignal signal) async {
-    if (!_current(generation)) return;
-    try {
-      if (signal is DBusObjectManagerInterfacesAddedSignal) {
-        _considerDevice(
-          generation,
-          signal.changedPath,
-          signal.interfacesAndProperties[_deviceInterface],
-        );
-      } else if (signal is DBusObjectManagerInterfacesRemovedSignal &&
-          signal.interfaces.contains(_deviceInterface)) {
-        await _deviceGone(generation, signal.changedPath);
-      } else if (signal is DBusPropertiesChangedSignal) {
-        if (signal.propertiesInterface == _deviceInterface) {
-          final connected = signal.changedProperties['Connected'];
-          if (connected != null && !connected.asBoolean()) {
-            await _deviceGone(generation, signal.path);
-          }
-          if (signal.changedProperties.containsKey('UUIDs')) {
-            _considerDevice(generation, signal.path, signal.changedProperties);
-          }
-        } else if (signal.propertiesInterface == _characteristicInterface &&
-            signal.path == _centralCharacteristic) {
-          final value = signal.changedProperties['Value'];
-          if (value != null && _centralDevice != null) {
-            final packet = _centralAssembler.accept(
-              Uint8List.fromList(value.asByteArray().toList()),
-            );
-            if (packet != null) {
-              await onEvent(
-                TransportEvent(
-                  TransportEventType.received,
-                  centralId(_centralDevice!),
-                  data: packet,
-                ),
-              );
-            }
-          }
-        }
+  Future<void> _doStop() async {
+    final session = _session;
+    final client = _client;
+    _session = null;
+    _client = null;
+    final errors = <Object>[];
+    if (session != null) {
+      await _teardown(session);
+      errors.addAll(session.cleanupErrors);
+    }
+    if (client != null) {
+      try {
+        await client.close();
+      } catch (error) {
+        errors.add(error);
       }
-    } catch (error) {
-      // Bad remote frames affect only their link, never the BlueZ signal loop.
-      if (signal.path == _centralCharacteristic && _centralDevice != null) {
-        await onEvent(
-          TransportEvent(
-            TransportEventType.sendFailed,
-            centralId(_centralDevice!),
-            error: '$error',
-          ),
-        );
-      }
+    }
+    if (errors.isNotEmpty) {
+      throw BleLifecycleException(
+        'BLE stop cleanup failed',
+        cleanupErrors: errors,
+      );
     }
   }
 
+  /// Releases every resource the session acquired. Concurrent callers share
+  /// the same teardown future. First, in-flight remote calls settle (a late
+  /// success still counts), then every acquired registration is released by
+  /// its final flag. The D-Bus client is closed by [stop] only.
+  Future<void> _teardown(_Session session) {
+    return session.teardownFuture ??= _doTeardown(session);
+  }
+
+  Future<void> _doTeardown(_Session session) async {
+    session.tornDown = true;
+    final client = session.client;
+    final signals = session.signals;
+    session.signals = null;
+    if (signals != null) {
+      try {
+        await signals.cancel();
+      } catch (error) {
+        session.cleanupErrors.add(error);
+      }
+    }
+    for (final link in session.links.toList()) {
+      link.alive = false;
+      link.assembler.reset();
+    }
+    session.centralAttempt = null;
+    // Pending bounded retries must not fire after the teardown.
+    session.centralRetryTimer?.cancel();
+    session.centralRetryTimer = null;
+    session.centralRetries.clear();
+    session.lastDeviceProperties.clear();
+    if (session.pendingRemote.isNotEmpty) {
+      // A late success of an already sent call must still be released below.
+      await Future.wait(session.pendingRemote.toList());
+    }
+    final adapterPath = session.adapterPath;
+    if (session.discovering && adapterPath != null) {
+      session.discovering = false;
+      try {
+        await client.callMethod(
+          adapterPath,
+          _adapterInterface,
+          'StopDiscovery',
+          [],
+        );
+        _logStage('stop.discovery.ok', link: adapterPath.value);
+      } on TimeoutException catch (error) {
+        // The reply timeout does not prove the release: keep the fact that
+        // the discovery session may remain allocated.
+        session.cleanupErrors.add(error);
+        NetworkDiagnostics.log(
+          'stop.discovery.timeout',
+          session: '${session.id}',
+          error: 'release unconfirmed, session may remain',
+        );
+      } catch (error) {
+        session.cleanupErrors.add(error);
+        _logStage('stop.discovery.fail', link: adapterPath.value, error: error);
+      }
+    }
+    if (session.advertisementRegistered && adapterPath != null) {
+      session.advertisementRegistered = false;
+      try {
+        await client.callMethod(
+          adapterPath,
+          _advertisingManagerInterface,
+          'UnregisterAdvertisement',
+          [DBusObjectPath(meshAdvertisementPath)],
+        );
+        _logStage('stop.unregister-advertisement.ok', link: adapterPath.value);
+      } on Object catch (error) {
+        session.cleanupErrors.add(error);
+        _logStage(
+          'stop.unregister-advertisement.fail',
+          link: adapterPath.value,
+          error: error,
+        );
+      }
+    }
+    if (session.applicationRegistered && adapterPath != null) {
+      session.applicationRegistered = false;
+      try {
+        await client.callMethod(
+          adapterPath,
+          _gattManagerInterface,
+          'UnregisterApplication',
+          [DBusObjectPath(meshRootPath)],
+        );
+        _logStage('stop.unregister-application.ok', link: adapterPath.value);
+      } on Object catch (error) {
+        session.cleanupErrors.add(error);
+        _logStage(
+          'stop.unregister-application.fail',
+          link: adapterPath.value,
+          error: error,
+        );
+      }
+    }
+    for (final object in session.objects) {
+      try {
+        await client.unregisterObject(object);
+      } catch (error) {
+        session.cleanupErrors.add(error);
+      }
+    }
+    session.objects.clear();
+    session.characteristic = null;
+    session.links.clear();
+  }
+
+  bool _isCurrent(_Session session) => session == _session && !session.tornDown;
+
+  Future<void> _onSignal(_Session session, BluezSignal signal) async {
+    if (!_isCurrent(session)) return;
+    switch (signal) {
+      case BluezInterfacesAdded(:final path, :final interfacesAndProperties):
+        _considerDevice(
+          session,
+          path,
+          interfacesAndProperties[_deviceInterface],
+        );
+      case BluezInterfacesRemoved(:final path, :final interfaces):
+        if (interfaces.contains(_deviceInterface)) {
+          _centralAttemptCancelled(session, path);
+          _deviceGone(session, path);
+        }
+      case BluezPropertiesChanged(
+        :final path,
+        :final interface,
+        :final changedProperties,
+      ):
+        if (interface == _deviceInterface) {
+          final connected = changedProperties['Connected'];
+          if (connected != null && !connected.asBoolean()) {
+            _centralAttemptCancelled(session, path);
+            _deviceGone(session, path);
+          }
+          if (changedProperties.containsKey('UUIDs')) {
+            _considerDevice(session, path, changedProperties);
+          }
+        } else if (interface == _characteristicInterface) {
+          _centralValue(session, path, changedProperties);
+        }
+    }
+  }
+
+  /// A gone or disconnected peer invalidates the running connect attempt
+  /// before a link exists, so its late StartNotify reply stays inert.
+  void _centralAttemptCancelled(_Session session, DBusObjectPath device) {
+    if (session.centralAttemptPath == device &&
+        session.centralAttempt != null) {
+      session.centralAttempt = null;
+    }
+    _cancelCentralRetry(session, device);
+  }
+
+  void _centralValue(
+    _Session session,
+    DBusObjectPath path,
+    Map<String, DBusValue> properties,
+  ) {
+    final value = properties['Value'];
+    if (value == null) return;
+    final link = _liveLinkByCharacteristic(session, path);
+    if (link == null) return;
+    try {
+      final packet = link.assembler.accept(
+        Uint8List.fromList(value.asByteArray().toList()),
+      );
+      if (packet != null) {
+        _emit(
+          session,
+          link,
+          TransportEvent(TransportEventType.received, link.id, data: packet),
+        );
+      }
+    } catch (error) {
+      // Bad remote frames affect only their own link, never the signal loop.
+      _emit(
+        session,
+        link,
+        TransportEvent(TransportEventType.sendFailed, link.id, error: '$error'),
+      );
+    }
+  }
+
+  _Link? _liveLinkByCharacteristic(_Session session, DBusObjectPath path) {
+    for (final link in session.links) {
+      if (link.alive &&
+          link.role == _LinkRole.central &&
+          link.peerCharacteristic == path) {
+        return link;
+      }
+    }
+    return null;
+  }
+
+  _Link? _livePeripheralLink(_Session session, String device) {
+    for (final link in session.links) {
+      if (link.alive &&
+          link.role == _LinkRole.peripheral &&
+          link.path == device) {
+        return link;
+      }
+    }
+    return null;
+  }
+
   void _considerDevice(
-    int generation,
+    _Session session,
     DBusObjectPath path,
     Map<String, DBusValue>? properties,
   ) {
-    if (!_current(generation) ||
+    if (!_isCurrent(session) ||
         properties == null ||
-        _connecting ||
-        _centralDevice != null ||
-        _peripheralDevice == path.value)
+        session.centralAttempt != null ||
+        _liveCentralLink(session) != null) {
       return;
+    }
+    if (_liveLinkByPath(session, path.value) != null) return;
     final uuids = properties['UUIDs'];
     if (uuids == null ||
         !uuids.asStringArray().any(
           (uuid) => uuid.toLowerCase() == meshServiceUuid,
-        ))
+        )) {
       return;
-    _connecting = true;
+    }
+    // Keep the device properties for bounded retries after an incomplete
+    // peer GATT resolution.
+    session.lastDeviceProperties[path.value] = properties;
+    final attempt = ++_connectSeq;
+    session.centralAttempt = attempt;
+    session.centralAttemptPath = path;
+    _logStage(
+      'central.attempt.begin',
+      link: path.value,
+    );
     unawaited(
-      _connectCentral(generation, path).whenComplete(() {
-        _connecting = false;
+      _connectCentral(session, path, attempt).whenComplete(() {
+        if (session.centralAttempt == attempt) {
+          session.centralAttempt = null;
+        }
       }),
     );
   }
 
-  Future<void> _connectCentral(int generation, DBusObjectPath device) async {
-    try {
-      try {
-        await _call(device, _deviceInterface, 'Connect', []);
-      } on DBusMethodResponseException catch (error) {
-        if (!error.toString().contains('AlreadyConnected')) rethrow;
-      }
-      DBusObjectPath? characteristic;
-      final deadline = DateTime.now().add(const Duration(seconds: 10));
-      while (_current(generation) && DateTime.now().isBefore(deadline)) {
-        final objects = await _manager!.getManagedObjects();
-        for (final entry in objects.entries) {
-          if (entry.key.value.startsWith('${device.value}/') &&
-              entry.value[_characteristicInterface]?['UUID']
-                      ?.asString()
-                      .toLowerCase() ==
-                  meshPacketUuid) {
-            characteristic = entry.key;
-            break;
-          }
-        }
-        if (characteristic != null) break;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-      if (!_current(generation) || characteristic == null) {
-        throw TimeoutException('GATT сервис соседа не найден');
-      }
-      await _call(characteristic, _characteristicInterface, 'StartNotify', []);
-      _centralDevice = device;
-      _centralCharacteristic = characteristic;
-      await onEvent(
-        TransportEvent(TransportEventType.connected, centralId(device)),
+  /// A central attempt finished while the peer GATT service/characteristic
+  /// was not fully resolved. BlueZ keeps discovering: the characteristic may
+  /// appear shortly afterwards, so a bounded retry is scheduled instead of
+  /// leaving the peer undiscovered until it re-appears. Retries are cancelled
+  /// by teardown, the session or the peer disappearing; the per-device count
+  /// keeps them finite.
+  void _scheduleCentralRetry(
+    _Session session,
+    DBusObjectPath device,
+    Object cause,
+  ) {
+    if (!_isCurrent(session)) return;
+    final retries = session.centralRetries[device.value] ?? 0;
+    if (retries >= 2) {
+      _logDiagnostics(
+        'central retry limit reached',
+        link: device.value,
+        error: cause,
       );
-    } catch (error) {
-      if (_current(generation)) {
-        await onEvent(
-          TransportEvent(
-            TransportEventType.sendFailed,
-            centralId(device),
-            error: '$error',
-          ),
-        );
-      }
+      return;
+    }
+    session.centralRetries[device.value] = retries + 1;
+    session.centralRetryTimer?.cancel();
+    session.centralRetryTimer = _clock.timer(const Duration(seconds: 3), () {
+      if (!_isCurrent(session)) return;
+      final properties = session.lastDeviceProperties[device.value];
+      if (properties == null) return;
+      _logStage(
+        'central.retry.start',
+        link: device.value,
+        error: 'attempt ${retries + 1}',
+      );
+      _considerDevice(session, device, properties);
+    });
+  }
+
+  /// Cancels a pending retry for [path] (peer gone or connection dropped).
+  void _cancelCentralRetry(_Session session, DBusObjectPath path) {
+    final key = path.value;
+    if (session.centralRetries.containsKey(key)) {
+      session.centralRetries.remove(key);
+      session.centralRetryTimer?.cancel();
+      session.centralRetryTimer = null;
     }
   }
 
+  _Link? _liveCentralLink(_Session session) {
+    for (final link in session.links) {
+      if (link.alive && link.role == _LinkRole.central) return link;
+    }
+    return null;
+  }
+
+  _Link? _liveLinkByPath(_Session session, String path) {
+    for (final link in session.links) {
+      if (link.alive && link.path == path) return link;
+    }
+    return null;
+  }
+
+  Future<void> _connectCentral(
+    _Session session,
+    DBusObjectPath device,
+    int attempt,
+  ) async {
+    try {
+      try {
+        await session.client.callMethod(
+          device,
+          _deviceInterface,
+          'Connect',
+          [],
+        );
+      } on DBusMethodResponseException catch (error) {
+        if (!error.toString().contains('AlreadyConnected')) rethrow;
+      }
+      if (!_attemptCurrent(session, attempt, device)) return;
+      _checkCurrent(session);
+      DBusObjectPath? characteristic;
+      final deadline = _clock.now().add(const Duration(seconds: 10));
+      while (_attemptCurrent(session, attempt, device) &&
+          _clock.now().isBefore(deadline)) {
+        final objects = await session.client.getManagedObjects();
+        if (!_attemptCurrent(session, attempt, device)) return;
+        _checkCurrent(session);
+        characteristic = _findPeerCharacteristic(session, device, objects);
+        if (characteristic != null) break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (!_attemptCurrent(session, attempt, device)) return;
+        _checkCurrent(session);
+      }
+      if (!_attemptCurrent(session, attempt, device) ||
+          characteristic == null) {
+        // Bounded: the peer may still be resolving its GATT database.
+        throw _PeerServicesUnavailable(device);
+      }
+      _logStage(
+        'central.characteristic.found',
+        link: characteristic.value,
+      );
+      try {
+        await session.client.callMethod(
+          characteristic,
+          _characteristicInterface,
+          'StartNotify',
+          [],
+        );
+        _logStage(
+          'central.startnotify.ok',
+          link: characteristic.value,
+        );
+      } on Object catch (error) {
+        _logStage(
+          'central.startnotify.fail',
+          link: characteristic.value,
+          error: error,
+        );
+        rethrow;
+      }
+      if (!_attemptCurrent(session, attempt, device)) {
+        // The peer vanished during the attempt: its late reply must not
+        // publish a Connected for a connection that no longer exists.
+        return;
+      }
+      _checkCurrent(session);
+      final link = _openLink(session, _LinkRole.central, device.value)
+        ..peerCharacteristic = characteristic;
+      session.centralRetries.remove(device.value);
+      _emit(
+        session,
+        link,
+        TransportEvent(TransportEventType.connected, link.id),
+      );
+      _logStage(
+        'central.connected-published',
+        link: link.id.value,
+      );
+    } on _TransportAborted {
+      return;
+    } on _PeerServicesUnavailable catch (error) {
+      _logStage(
+        'central.services-unresolved',
+        link: device.value,
+        error: error,
+      );
+      _scheduleCentralRetry(session, device, error);
+      if (session.centralAttempt == attempt) session.centralAttempt = null;
+    } catch (error) {
+      // The cause stays observable for diagnostics without fabricating a
+      // SendFailed for a link that was never opened.
+      _logDiagnostics('central connect failed', link: device.value, error: error);
+      if (session.centralAttempt == attempt) session.centralAttempt = null;
+    }
+  }
+
+  DBusObjectPath? _findPeerCharacteristic(
+    _Session session,
+    DBusObjectPath device,
+    BluezObjects objects,
+  ) {
+    for (final entry in objects.entries) {
+      if (entry.key.value.startsWith('${device.value}/') &&
+          entry.value[_characteristicInterface]?['UUID']
+                  ?.asString()
+                  .toLowerCase() ==
+              meshPacketUuid) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  /// Opens a fresh physical link for [path], retiring any earlier link that
+  /// used the same path so late bytes cannot cross links.
+  _Link _openLink(_Session session, _LinkRole role, String path) {
+    for (final link in session.links.toList()) {
+      if (link.alive && link.path == path) _retireLink(session, link);
+    }
+    final link = _Link(role, ++_linkSeq, path);
+    session.links.add(link);
+    return link;
+  }
+
   Future<void> _receivePeripheral(
-    int generation,
+    _Session session,
     String device,
     Uint8List frame,
     int mtu,
   ) async {
-    if (!_current(generation)) return;
-    if (_peripheralDevice != null && _peripheralDevice != device) {
-      throw StateError('Peripheral link limit reached');
-    }
-    if (_peripheralDevice == null) {
-      _peripheralDevice = device;
-      await onEvent(
-        TransportEvent(TransportEventType.connected, peripheralId(device)),
+    if (!_isCurrent(session)) return;
+    var link = _livePeripheralLink(session, device);
+    if (link == null) {
+      // One Peripheral link limit: a second peer is rejected without a link
+      // or an assembler buffer.
+      if (_livePeripheralCount(session) >= 1) {
+        throw StateError('Peripheral link limit reached: $device rejected');
+      }
+      link = _openLink(session, _LinkRole.peripheral, device);
+      _emit(
+        session,
+        link,
+        TransportEvent(TransportEventType.connected, link.id),
       );
     }
-    _peripheralMtu = mtu.clamp(23, BleFrames.maxAttMtu);
-    final packet = _peripheralAssembler.accept(frame);
-    if (packet != null) {
-      await onEvent(
-        TransportEvent(
-          TransportEventType.received,
-          peripheralId(device),
-          data: packet,
-        ),
-      );
-    }
-  }
-
-  Future<void> _deviceGone(int generation, DBusObjectPath device) async {
-    if (!_current(generation)) return;
-    if (_centralDevice == device) {
-      _centralDevice = null;
-      _centralCharacteristic = null;
-      _centralAssembler.reset();
-      await onEvent(
-        TransportEvent(TransportEventType.disconnected, centralId(device)),
-      );
-    }
-    if (_peripheralDevice == device.value) {
-      await _disconnectPeripheral(generation);
-    }
-  }
-
-  Future<void> _disconnectPeripheral(int generation) async {
-    final device = _peripheralDevice;
-    if (!_current(generation) || device == null) return;
-    _peripheralDevice = null;
-    _peripheralAssembler.reset();
-    await onEvent(
-      TransportEvent(TransportEventType.disconnected, peripheralId(device)),
+    link.mtu = math.max(
+      BleFrames.minAttMtu,
+      math.min(mtu, BleFrames.maxAttMtu),
     );
-  }
-
-  Future<void> send(ConnectionId connection, Uint8List packet) async {
-    if (!_started) throw StateError('BLE transport stopped');
-    if (connection.value.startsWith('central:')) {
-      final path = _centralCharacteristic;
-      if (path == null ||
-          connection.value != centralId(_centralDevice!).value) {
-        throw StateError('GATT Central link closed');
-      }
-      for (final frame in BleFrames.split(packet)) {
-        await _call(path, _characteristicInterface, 'WriteValue', [
-          DBusArray.byte(frame),
-          DBusDict.stringVariant({'type': DBusString('request')}),
-        ]);
-      }
-    } else if (connection.value.startsWith('peripheral:') &&
-        connection.value == peripheralId(_peripheralDevice ?? '').value) {
-      for (final frame in BleFrames.split(packet, mtu: _peripheralMtu)) {
-        await _characteristic!.notify(frame);
-      }
-    } else {
-      throw StateError('Unknown BLE connection');
+    final packet = link.assembler.accept(frame);
+    if (packet != null) {
+      _emit(
+        session,
+        link,
+        TransportEvent(TransportEventType.received, link.id, data: packet),
+      );
     }
   }
 
-  Future<void> stop() async {
-    ++_generation;
-    _started = false;
-    await _signals?.cancel();
-    _signals = null;
-    final bus = _bus;
-    final adapter = _adapterPath;
-    if (bus != null && adapter != null) {
-      if (_discovering) {
-        try {
-          await _call(adapter, _adapterInterface, 'StopDiscovery', []);
-        } catch (_) {}
-      }
-      if (_advertisementRegistered) {
-        try {
-          await _call(
-            adapter,
-            'org.bluez.LEAdvertisingManager1',
-            'UnregisterAdvertisement',
-            [DBusObjectPath(meshAdvertisementPath)],
-          );
-        } catch (_) {}
-      }
-      if (_applicationRegistered) {
-        try {
-          await _call(
-            adapter,
-            'org.bluez.GattManager1',
-            'UnregisterApplication',
-            [DBusObjectPath(meshRootPath)],
-          );
-        } catch (_) {}
+  int _livePeripheralCount(_Session session) {
+    var count = 0;
+    for (final link in session.links) {
+      if (link.alive && link.role == _LinkRole.peripheral) count++;
+    }
+    return count;
+  }
+
+  void _peripheralNotifyGone(_Session session) {
+    if (!_isCurrent(session)) return;
+    for (final link in session.links.toList()) {
+      if (link.alive && link.role == _LinkRole.peripheral) {
+        _retireLink(session, link);
       }
     }
-    if (bus != null) {
-      for (final object in [_advertisement, _characteristic, _service, _root]) {
-        if (object != null) await bus.unregisterObject(object);
+  }
+
+  void _deviceGone(_Session session, DBusObjectPath device) {
+    if (!_isCurrent(session)) return;
+    _cancelCentralRetry(session, device);
+    session.lastDeviceProperties.remove(device.value);
+    for (final link in session.links.toList()) {
+      if (link.alive && link.path == device.value) {
+        _retireLink(session, link);
       }
-      await bus.close();
     }
-    _bus = null;
-    _manager = null;
-    _adapterPath = null;
-    _root = null;
-    _service = null;
-    _characteristic = null;
-    _advertisement = null;
-    _centralDevice = null;
-    _centralCharacteristic = null;
-    _peripheralDevice = null;
-    _centralAssembler.reset();
-    _peripheralAssembler.reset();
-    _applicationRegistered = false;
-    _advertisementRegistered = false;
-    _discovering = false;
+  }
+
+  @override
+  Future<void> send(
+    ConnectionId connection,
+    Uint8List packet, {
+    Duration? budget,
+  }) async {
+    final session = _session;
+    if (session == null || session.tornDown) {
+      throw StateError('BLE transport stopped');
+    }
+    _Link? link;
+    for (final candidate in session.links) {
+      // The FFI boundary rebuilds ConnectionId from the string, so the link
+      // is addressed by its textual value, not by object identity.
+      if (candidate.alive && candidate.id.value == connection.value) {
+        link = candidate;
+        break;
+      }
+    }
+    if (link == null) throw StateError('BLE link closed');
+    // The repository passes the remaining share of its absolute 8-second
+    // send deadline; without it the full budget applies.
+    final allowance = budget ?? sendBudget;
+    final expiry = Completer<void>();
+    final timer = _clock.timer(allowance, () {
+      if (!expiry.isCompleted) expiry.complete();
+    });
+    try {
+      final mtu = link.role == _LinkRole.peripheral
+          ? link.mtu
+          : BleFrames.minAttMtu;
+      final target = link;
+      for (final frame in BleFrames.split(packet, mtu: mtu)) {
+        if (expiry.isCompleted) {
+          throw TimeoutException(
+            'Отправка BLE пакета превысила срок',
+            allowance,
+          );
+        }
+        if (!target.alive || session != _session || session.tornDown) {
+          throw StateError('BLE link closed during send');
+        }
+        await _boundedSend(() => _sendFrame(session, target, frame), expiry);
+        if (!target.alive || session != _session || session.tornDown) {
+          throw StateError('BLE link closed during send');
+        }
+        if (expiry.isCompleted) {
+          throw TimeoutException(
+            'Отправка BLE пакета превысила срок',
+            allowance,
+          );
+        }
+      }
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  /// Races the fragment against the packet deadline: the operation finishes
+  /// at the deadline even if the D-Bus reply is still hanging in a test gate.
+  /// A late failure of the abandoned reply is swallowed, it can no longer
+  /// influence the finished operation.
+  Future<void> _boundedSend(
+    Future<void> Function() work,
+    Completer<void> expiry,
+  ) {
+    final pending = work();
+    unawaited(pending.catchError((Object _) {}));
+    return Future.any<void>([
+      pending,
+      expiry.future.then<void>((_) {
+        throw TimeoutException(
+          'Отправка BLE пакета превысила 8 секунд',
+          sendBudget,
+        );
+      }),
+    ]);
+  }
+
+  Future<void> _sendFrame(_Session session, _Link link, Uint8List frame) {
+    final client = session.client;
+    if (link.role == _LinkRole.central) {
+      final path = link.peerCharacteristic;
+      if (path == null) throw StateError('BLE link has no peer characteristic');
+      return client.callMethod(path, _characteristicInterface, 'WriteValue', [
+        DBusArray.byte(frame),
+        DBusDict.stringVariant({'type': DBusString('request')}),
+      ]);
+    }
+    final characteristic = session.characteristic;
+    if (characteristic == null) {
+      throw StateError('BLE link has no local characteristic');
+    }
+    return characteristic.notify(frame);
   }
 }

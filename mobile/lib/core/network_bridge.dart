@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'network_client.dart';
 import 'network_ffi_models.dart';
 
 typedef _NoArgNative = Int32 Function();
@@ -61,7 +62,7 @@ typedef _FreeNative = Void Function(Pointer<Void>);
 typedef _FreeDart = void Function(Pointer<Void>);
 
 /// Typed Dart side of the Go network C ABI. Packet bytes stay opaque here.
-final class NetworkBridge {
+final class NetworkBridge implements NetworkClient {
   NetworkBridge(DynamicLibrary library)
     : _initialize = library.lookupFunction<_NoArgNative, _NoArgDart>(
         'NetworkInitialize',
@@ -96,6 +97,7 @@ final class NetworkBridge {
   final _FreeDart _free;
 
   NetworkEngineState _state = NetworkEngineState.uninitialized;
+  @override
   NetworkEngineState get state => _state;
   Timer? _timer;
   StreamController<TransportCommand>? _commands;
@@ -104,6 +106,7 @@ final class NetworkBridge {
     if (code != 0) throw NetworkFfiException(operation, code);
   }
 
+  @override
   void initialize() {
     _check(_initialize(), 'initialize');
     if (_state == NetworkEngineState.uninitialized) {
@@ -111,6 +114,7 @@ final class NetworkBridge {
     }
   }
 
+  @override
   int start() {
     final session = calloc<Uint64>();
     try {
@@ -122,11 +126,13 @@ final class NetworkBridge {
     }
   }
 
+  @override
   void stop() {
     _check(_stop(), 'stop');
     _state = NetworkEngineState.stopped;
   }
 
+  @override
   void emit(int session, TransportEvent event) {
     final connection = _bytes(utf8.encode(event.connection.value));
     final data = _bytes(event.data ?? Uint8List(0));
@@ -201,6 +207,7 @@ final class NetworkBridge {
     }
   }
 
+  @override
   void complete(TransportCommand command, {String? error}) {
     final message = _bytes(utf8.encode(error ?? ''));
     try {
@@ -213,6 +220,7 @@ final class NetworkBridge {
     }
   }
 
+  @override
   List<DirectNeighbor> neighbors() {
     final value = _readText(_neighbors, 'neighbors');
     final decoded = jsonDecode(value!) as List<dynamic>;
@@ -232,6 +240,7 @@ final class NetworkBridge {
         .toList(growable: false);
   }
 
+  @override
   NetworkError? lastError() {
     final message = _readText(_lastError, 'last error');
     return message == null ? null : NetworkError(message);
@@ -252,6 +261,7 @@ final class NetworkBridge {
 
   /// Polls without blocking the Dart event loop. The caller owns each command
   /// result and must call [complete] after the platform operation finishes.
+  @override
   Stream<TransportCommand> watchCommands({
     Duration interval = const Duration(milliseconds: 50),
   }) {
@@ -281,6 +291,7 @@ final class NetworkBridge {
     return controller.stream;
   }
 
+  @override
   void stopPolling() {
     _timer?.cancel();
     _timer = null;

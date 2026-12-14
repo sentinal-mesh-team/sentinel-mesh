@@ -9,6 +9,6 @@ Exec=/usr/bin/ru.sentinelmesh.mobile
 X-Nemo-Application-Type=silica-qt5
 
 [X-Application]
-Permissions=UserDirs;DeviceInfo;RemovableMedia;Location;Internet;Bluetooth
+Permissions=Bluetooth;UserDirs;DeviceInfo;RemovableMedia;Location;Internet
 OrganizationName=ru.sentinelmesh
 ApplicationName=mobile

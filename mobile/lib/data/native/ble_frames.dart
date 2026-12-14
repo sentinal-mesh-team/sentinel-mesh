@@ -17,8 +17,9 @@ abstract final class BleFrames {
     if (packet.isEmpty || packet.length > maxPacketBytes) {
       throw RangeError.range(packet.length, 1, maxPacketBytes, 'packet.length');
     }
-    if (mtu < minAttMtu)
+    if (mtu < minAttMtu) {
       throw RangeError.range(mtu, minAttMtu, maxAttMtu, 'mtu');
+    }
     final payload = math.min(mtu, maxAttMtu) - 3 - headerBytes;
     for (var offset = 0; offset < packet.length; offset += payload) {
       final count = math.min(payload, packet.length - offset);

@@ -70,12 +70,21 @@ final class MeshGattService extends MeshBluezObject {
 }
 
 final class MeshGattCharacteristic extends MeshBluezObject {
-  MeshGattCharacteristic({required this.onWrite, required this.onNotifyChanged})
-    : super(DBusObjectPath(meshPacketPath));
+  MeshGattCharacteristic({
+    required this.onWrite,
+    required this.onNotifyChanged,
+    this.onNotify,
+  }) : super(DBusObjectPath(meshPacketPath));
 
   final Future<void> Function(String devicePath, Uint8List frame, int mtu)
   onWrite;
   final void Function(bool enabled) onNotifyChanged;
+
+  /// Narrow observable notify boundary: when set, it receives every emitted
+  /// notification (bytes, count and order are observable) and replaces the
+  /// default D-Bus properties emission. The production transport uses it to
+  /// log and forward; without it the default emission applies.
+  final Future<void> Function(Uint8List bytes)? onNotify;
   bool notifying = false;
   Uint8List _value = Uint8List(0);
 
@@ -184,6 +193,8 @@ final class MeshGattCharacteristic extends MeshBluezObject {
   Future<void> notify(Uint8List frame) async {
     if (!notifying) throw StateError('No GATT notification subscriber');
     _value = frame;
+    final hooked = onNotify;
+    if (hooked != null) return hooked(frame);
     await emitPropertiesChanged(
       _characteristicInterface,
       changedProperties: {'Value': DBusArray.byte(frame)},
@@ -223,7 +234,9 @@ final class MeshAdvertisement extends MeshBluezObject {
   ];
 
   @override
-  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall methodCall) async =>
+  Future<DBusMethodResponse> handleMethodCall(
+    DBusMethodCall methodCall,
+  ) async =>
       methodCall.interface == _advertisementInterface &&
           methodCall.name == 'Release'
       ? DBusMethodSuccessResponse()
