@@ -12,4 +12,4 @@
 | GEO-20261125-001 | Первая реализация геолокации Aurora | completed | 2026-11-25T22:28:57+03:00 | [completed/GEO-20261125-001.md](completed/GEO-20261125-001.md) |
 | NET-20261215-004 | Запуск Mesh восстановлен перезапуском Bluetooth; advertising/discovery успешны на двух планшетах | completed | 2026-12-15T20:46:59+03:00 | [completed/NET-20261215-004.md](completed/NET-20261215-004.md) |
 | NET-20261215-005 | Пауза: +11 установлена; Future-fix только в исходниках, 29/29 host; advertising 0x03 открыт | paused | 2026-12-15T22:12:54+03:00 | [active/NET-20261215-005.md](active/NET-20261215-005.md) |
-| RELEASE-20261215-006 | Все изменения в main и очистка побочных веток; проверки перед публикацией | in_progress | 2026-12-15T22:17:33+03:00 | [active/RELEASE-20261215-006.md](active/RELEASE-20261215-006.md) |
+| RELEASE-20261215-006 | Все изменения опубликованы в main; побочные ветки удалены; 109 Flutter + Go/FFI пройдены | completed | 2026-12-15T22:26:01+03:00 | [completed/RELEASE-20261215-006.md](completed/RELEASE-20261215-006.md) |
