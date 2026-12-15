@@ -4,6 +4,8 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
+import 'package:mobile/core/chat_bridge.dart';
 import 'package:mobile/core/go_bridge.dart';
 import 'package:mobile/core/network_ffi_models.dart';
 
@@ -79,6 +81,14 @@ Future<void> main(List<String> args) async {
             (aa.single as Map)['nodeId'] == bProfile['id'] &&
             (bb.single as Map)['nodeId'] == aProfile['id'];
       });
+      await _chatScenario(
+        a: a,
+        b: b,
+        aSession: aSession,
+        bSession: bSession,
+        aProfile: aProfile,
+        bProfile: bProfile,
+      );
       final stale = await a.request({
         'op': 'emit',
         'session': aSession - 1,
@@ -177,6 +187,16 @@ Future<void> main(List<String> args) async {
       await a.complete(restartCommand);
       await a.request({'op': 'stop'});
       await a.complete(await a.nextCommand());
+      // Chat history survives the reopen of the same database.
+      await b.request({'op': 'reopen'});
+      final bAfterReopen = await b.request({
+        'op': 'chatMessages',
+        'peer': aProfile['id'],
+      });
+      _expect(
+        (bAfterReopen['messages'] as List).length == 2,
+        'chat history lost after reopen',
+      );
       stdout.writeln(
         'Two-process Dart FFI HELLO, neighbours, stale event, error and lifecycle passed.',
       );
@@ -188,6 +208,214 @@ Future<void> main(List<String> args) async {
   } finally {
     await directory.delete(recursive: true);
   }
+}
+
+/// Direct chat over the real ABI: stored before SEND, ACK after the peer
+/// commit, deduplication of a repeated DATA, manual retry with a lost ACK
+/// and a late ACK that still confirms.
+Future<void> _chatScenario({
+  required _Peer a,
+  required _Peer b,
+  required int aSession,
+  required int bSession,
+  required Map<String, dynamic> aProfile,
+  required Map<String, dynamic> bProfile,
+}) async {
+  // 1. Stored before the transport work: the row is pending with a reason
+  //    once the SEND is enqueued.
+  final first = await a.request({
+    'op': 'chatSend',
+    'peer': bProfile['id'],
+    'text': 'привет, сосед!',
+  });
+  _expect(first['code'] == 0, 'chatSend failed: ${first['code']}');
+  _expect(first['message']['status'] == 'pending', 'chat send not pending');
+  final data1 = await a.nextCommand();
+  _expect(
+    data1['type'] == 'send' && data1['connection'] == 'a-b',
+    'chat DATA was not enqueued on the identified link',
+  );
+  await b.request({
+    'op': 'emit',
+    'session': bSession,
+    'type': 'received',
+    'connection': 'b-a',
+    'data': data1['data'],
+  });
+  await a.complete(data1);
+  // 2. The peer committed the message and answered with an ACK command.
+  final ack1 = await b.nextCommand();
+  _expect(ack1['type'] == 'send', 'the peer produced no ACK command');
+  await a.request({
+    'op': 'emit',
+    'session': aSession,
+    'type': 'received',
+    'connection': 'a-b',
+    'data': ack1['data'],
+  });
+  await b.complete(ack1);
+  await _waitUntil(() async {
+    final history = await a.request({
+      'op': 'chatMessages',
+      'peer': bProfile['id'],
+    });
+    final messages = history['messages'] as List;
+    return messages.length == 1 &&
+        (messages.single as Map)['status'] == 'delivered';
+  });
+  final bHistory = await b.request({
+    'op': 'chatMessages',
+    'peer': aProfile['id'],
+  });
+  _expect(
+    (bHistory['messages'] as List).length == 1 &&
+        (bHistory['messages'].single as Map)['text'] == 'привет, сосед!',
+    'the incoming message was not stored on the peer',
+  );
+  // 3. Retry of a delivered message returns it unchanged.
+  final retriedDelivered = await a.request({
+    'op': 'chatRetry',
+    'peer': bProfile['id'],
+    'message': first['message']['messageId'],
+  });
+  _expect(
+    retriedDelivered['message']['status'] == 'delivered',
+    'retry changed a delivered message',
+  );
+  // 4. Lost ACK: the second message is sent and retried, but the ACK is
+  //    not forwarded yet. The peer must not store a duplicate row.
+  final second = await a.request({
+    'op': 'chatSend',
+    'peer': bProfile['id'],
+    'text': 'второе сообщение',
+  });
+  _expect(second['message']['status'] == 'pending', 'second send not pending');
+  final data2 = await a.nextCommand();
+  await b.request({
+    'op': 'emit',
+    'session': bSession,
+    'type': 'received',
+    'connection': 'b-a',
+    'data': data2['data'],
+  });
+  await a.complete(data2);
+  final ack2 = await b.nextCommand();
+  final retry = await a.request({
+    'op': 'chatRetry',
+    'peer': bProfile['id'],
+    'message': second['message']['messageId'],
+  });
+  _expect(retry['code'] == 0, 'manual retry failed');
+  final data3 = await a.nextCommand();
+  await b.request({
+    'op': 'emit',
+    'session': bSession,
+    'type': 'received',
+    'connection': 'b-a',
+    'data': data3['data'],
+  });
+  await a.complete(data3);
+  final ack3 = await b.nextCommand();
+  await b.complete(ack2);
+  await b.complete(ack3);
+  // 5. The late ACKs arrive after the retries and still confirm exactly
+  //    one message; the peer history keeps a single incoming row.
+  await a.request({
+    'op': 'emit',
+    'session': aSession,
+    'type': 'received',
+    'connection': 'a-b',
+    'data': ack2['data'],
+  });
+  await a.request({
+    'op': 'emit',
+    'session': aSession,
+    'type': 'received',
+    'connection': 'a-b',
+    'data': ack3['data'],
+  });
+  await _waitUntil(() async {
+    final history = await a.request({
+      'op': 'chatMessages',
+      'peer': bProfile['id'],
+    });
+    final messages = history['messages'] as List;
+    final secondRow = messages.where(
+      (m) => (m as Map)['messageId'] == second['message']['messageId'],
+    );
+    return messages.length == 2 &&
+        secondRow.length == 1 &&
+        secondRow.single['status'] == 'delivered';
+  });
+  final bFinal = await b.request({
+    'op': 'chatMessages',
+    'peer': aProfile['id'],
+  });
+  _expect(
+    (bFinal['messages'] as List).length == 2,
+    'a repeated DATA created a duplicate row',
+  );
+  // 6. Conversations list both dialogues of A (only one peer here).
+  final conversations = await a.request({'op': 'chatConversations'});
+  _expect(
+    (conversations['conversations'] as List).length == 1,
+    'unexpected conversation count',
+  );
+  // 7. Honest argument validation over the real ABI.
+  final selfSend = await a.request({
+    'op': 'chatSend',
+    'peer': aProfile['id'],
+    'text': 'себе',
+  });
+  _expect(selfSend['code'] == -3, 'self send was accepted');
+  final spaces = await a.request({
+    'op': 'chatSend',
+    'peer': bProfile['id'],
+    'text': '   ',
+  });
+  _expect(spaces['code'] == -1, 'spaces-only text was accepted');
+  final zeroRetry = await a.request({
+    'op': 'chatRetry',
+    'peer': bProfile['id'],
+    'message': '00' * 16,
+  });
+  _expect(zeroRetry['code'] == -1, 'zero message retry was accepted');
+  final unknownRetry = await a.request({
+    'op': 'chatRetry',
+    'peer': bProfile['id'],
+    'message': 'ab' * 16,
+  });
+  _expect(unknownRetry['code'] == -7, 'unknown retry was accepted');
+  final badLimit = await a.request({
+    'op': 'chatMessages',
+    'peer': bProfile['id'],
+    'limit': 0,
+  });
+  _expect(badLimit['code'] == -1, 'invalid limit was accepted');
+  // 8. Cursor pagination over the real ABI returns every row exactly once
+  //    without skipping rows between pages.
+  final seenSeqs = <int>{};
+  var cursor = 0;
+  for (var round = 0; round < 5; round++) {
+    final page = await a.request({
+      'op': 'chatMessages',
+      'peer': bProfile['id'],
+      'beforeSeq': cursor,
+      'limit': 1,
+    });
+    final messages = page['messages'] as List;
+    for (final row in messages) {
+      final seq = row['seq'] as int;
+      _expect(!seenSeqs.contains(seq), 'cursor returned seq $seq twice');
+      seenSeqs.add(seq);
+    }
+    final next = page['next'] as int?;
+    if (next == null || next == 0) break;
+    _expect(messages.isNotEmpty, 'cursor without rows hides history');
+    cursor = next;
+  }
+  _expect(seenSeqs.length == 2, 'cursor pagination lost rows');
+  // Cyrillic round trip is covered by the first message text.
 }
 
 Future<void> _pollingLifecycle(String path) async {
@@ -216,7 +444,8 @@ Future<void> _pollingLifecycle(String path) async {
 }
 
 Future<void> _runPeer(String path) async {
-  final bridge = GoBridge();
+  _peerPath = path;
+  var bridge = GoBridge();
   bridge.initialize(path);
   bridge.network.initialize();
   await for (final line
@@ -289,6 +518,78 @@ Future<void> _runPeer(String path) async {
           };
         case 'error':
           response = {'error': bridge.network.lastError()?.message};
+        case 'chatSend':
+          final chat = ChatBridge(bridge.library);
+          try {
+            final payload = chat.send(
+              request['peer'] as String,
+              request['text'] as String,
+            );
+            response = {
+              'code': 0,
+              'message': jsonDecode(payload) as Map<String, dynamic>,
+            };
+          } on ChatFfiException catch (error) {
+            response = {'code': error.code};
+          }
+        case 'chatRetry':
+          final chat = ChatBridge(bridge.library);
+          try {
+            final payload = chat.retry(
+              request['peer'] as String,
+              request['message'] as String,
+            );
+            response = {
+              'code': 0,
+              'message': jsonDecode(payload) as Map<String, dynamic>,
+            };
+          } on ChatFfiException catch (error) {
+            response = {'code': error.code};
+          }
+        case 'chatMessages':
+          final chat = ChatBridge(bridge.library);
+          final peerId = request['peer'] as String;
+          final beforeSeq = (request['beforeSeq'] ?? 0) as int;
+          final limit = (request['limit'] ?? 50) as int;
+          try {
+            final page = chat.history(
+              peerId,
+              beforeSeq: beforeSeq,
+              limit: limit,
+            );
+            response = {
+              'code': 0,
+              'messages': [
+                for (final row in page.messages)
+                  jsonDecode(row.encode()) as Map<String, dynamic>,
+              ],
+              'next': page.nextBeforeSeq,
+            };
+          } on ChatFfiException catch (error) {
+            response = {'code': error.code};
+          }
+        case 'chatConversations':
+          final chat = ChatBridge(bridge.library);
+          final page = chat.conversations(
+            beforeSeq: (request['beforeSeq'] ?? 0) as int,
+            limit: (request['limit'] ?? 50) as int,
+          );
+          response = {
+            'code': 0,
+            'conversations': [
+              for (final conversation in page.conversations)
+                {
+                  'peerNodeId': conversation.peerNodeId,
+                  'lastSeq': conversation.lastSeq,
+                },
+            ],
+            'next': page.nextBeforeSeq,
+          };
+        case 'reopen':
+          bridge.close();
+          bridge = GoBridge();
+          bridge.initialize(_peerPath!);
+          response = {};
         case 'close':
           bridge.close();
           stdout.writeln(jsonEncode({}));
@@ -303,6 +604,8 @@ Future<void> _runPeer(String path) async {
   }
   bridge.close();
 }
+
+String? _peerPath;
 
 final class _Peer {
   _Peer(this.process, this.lines);
@@ -457,5 +760,50 @@ void _invalidAbiArguments() {
   _expect(
     result(1, 1, nullptr, 513) == -1,
     'NetworkCommandResult accepted oversized error',
+  );
+  final chatSend = library
+      .lookupFunction<
+        Int32 Function(
+          Pointer<Uint8>,
+          Int32,
+          Pointer<Utf8>,
+          Int32,
+          Pointer<Pointer<Utf8>>,
+        ),
+        int Function(
+          Pointer<Uint8>,
+          int,
+          Pointer<Utf8>,
+          int,
+          Pointer<Pointer<Utf8>>,
+        )
+      >('ChatSend');
+  final chatMessages = library
+      .lookupFunction<
+        Int32 Function(
+          Pointer<Uint8>,
+          Int32,
+          Int64,
+          Int32,
+          Pointer<Pointer<Utf8>>,
+        ),
+        int Function(Pointer<Uint8>, int, int, int, Pointer<Pointer<Utf8>>)
+      >('ChatMessages');
+  final chatConversations = library
+      .lookupFunction<
+        Int32 Function(Int64, Int32, Pointer<Pointer<Utf8>>),
+        int Function(int, int, Pointer<Pointer<Utf8>>)
+      >('ChatConversations');
+  _expect(
+    chatSend(nullptr, 32, nullptr, 0, nullptr) == -1,
+    'ChatSend accepted null output',
+  );
+  _expect(
+    chatMessages(nullptr, 32, 0, 50, nullptr) == -1,
+    'ChatMessages accepted null output',
+  );
+  _expect(
+    chatConversations(0, 50, nullptr) == -1,
+    'ChatConversations accepted null output',
   );
 }

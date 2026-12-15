@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import '../domain/models/app_settings.dart';
+import '../domain/models/chat_message.dart';
 import '../domain/models/location_fix.dart';
 import '../domain/models/network_snapshot.dart';
 import '../domain/models/offline_area.dart';
 import '../domain/models/tracking.dart';
+import '../domain/repositories/chat_repository.dart';
 import '../domain/repositories/location_provider.dart';
 import '../domain/repositories/network_repository.dart';
 import '../domain/repositories/offline_maps_repository.dart';
@@ -44,6 +46,7 @@ final class UnavailableNetworkRepository implements NetworkRepository {
   Stream<NetworkSnapshot> watch() => Stream.value(
     NetworkSnapshot(
       enabled: false,
+      lifecycle: MeshLifecycle.unavailable,
       bluetoothEnabled: false,
       discovered: const [],
     ),
@@ -54,6 +57,28 @@ final class UnavailableNetworkRepository implements NetworkRepository {
   @override
   Future<void> setBluetoothEnabled(bool value) async =>
       throw UnsupportedError('Bluetooth control is unavailable');
+}
+
+/// Used on platforms without Go Core: chat is explicitly unavailable
+/// instead of pretending to store messages.
+final class UnavailableChatRepository implements ChatRepository {
+  @override
+  Future<ChatMessage> send(String peerNodeId, String text) async =>
+      throw UnsupportedError('Chat is unavailable without Go Core');
+  @override
+  Future<ChatMessage> retry(String peerNodeId, String messageId) async =>
+      throw UnsupportedError('Chat is unavailable without Go Core');
+  @override
+  Future<ChatHistoryPage> history(
+    String peerNodeId, {
+    int beforeSeq = 0,
+    int limit = 50,
+  }) async => ChatHistoryPage(messages: const []);
+  @override
+  Future<ChatConversationPage> conversations({
+    int beforeSeq = 0,
+    int limit = 50,
+  }) async => ChatConversationPage(conversations: const []);
 }
 
 final class UnavailableOfflineMapsRepository implements OfflineMapsRepository {

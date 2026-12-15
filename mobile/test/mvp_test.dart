@@ -49,7 +49,7 @@ void main() {
     expect(find.text('Mesh недоступен'), findsOneWidget);
     expect(find.textContaining('Обнаруженные участники · 0'), findsOneWidget);
     expect(
-      find.text('Сеть недоступна: транспорт не реализован'),
+      find.text('Сеть недоступна: транспорт не подключён'),
       findsOneWidget,
     );
     expect(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -66,13 +67,19 @@ final class NetworkDiagnostics {
   static Future<void> _append(String line) async {
     final file = _file;
     if (file == null) return;
+    // The size limit counts actual UTF-8 bytes, not Dart string code units.
+    final bytes = utf8.encode(line);
     try {
-      if (_size >= _maxBytes) {
-        file.renameSync('${file.path}.1');
+      // Rotate before the record would push the file past the limit, so
+      // both the active file and the rotated one stay within 256 KiB.
+      if (_size + bytes.length > _maxBytes) {
+        await file.rename('${file.path}.1');
         _size = 0;
       }
-      file.writeAsStringSync(line, mode: FileMode.append, flush: false);
-      _size += line.length;
+      // Sequential async writes keep records in log-call order without
+      // blocking the event loop with synchronous file I/O.
+      await file.writeAsBytes(bytes, mode: FileMode.append, flush: false);
+      _size += bytes.length;
     } on Object {
       // A diagnostics file failure must never change a network result.
     }

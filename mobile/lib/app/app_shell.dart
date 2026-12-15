@@ -10,9 +10,16 @@ class AppShell extends StatelessWidget {
   final Widget child;
   static const paths = ['/map', '/offline-maps', '/network', '/settings'];
 
+  /// Chat dialogues live under /network/chat/:nodeId and keep the Network
+  /// tab selected.
+  static int _selectedIndex(String path) {
+    if (path.startsWith('/network')) return 2;
+    return paths.indexOf(path).clamp(0, paths.length - 1);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final index = paths.indexOf(path).clamp(0, paths.length - 1);
+    final index = _selectedIndex(path);
     return LayoutBuilder(
       builder: (context, constraints) {
         final rail = AdaptiveBreakpoints.useRail(

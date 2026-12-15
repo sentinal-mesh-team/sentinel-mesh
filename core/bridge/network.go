@@ -60,7 +60,7 @@ func NetworkInitialize() C.int32_t {
 		return netOK
 	}
 	adapter := ffitransport.New()
-	engine, err := node.New(database, adapter)
+	engine, err := node.New(database, database, adapter)
 	if err != nil {
 		return netInternal
 	}

@@ -1,4 +1,5 @@
 import '../data/production_repositories.dart';
+import '../domain/repositories/chat_repository.dart';
 import '../domain/repositories/location_provider.dart';
 import '../domain/repositories/network_repository.dart';
 import '../domain/repositories/offline_maps_repository.dart';
@@ -29,12 +30,15 @@ final class AppDependencies {
     required this.offlineMaps,
     required this.settings,
     required this.mapRenderer,
+    ChatRepository? chat,
     Future<void> Function()? dispose,
-  }) : _dispose = dispose;
+  }) : chat = chat ?? UnavailableChatRepository(),
+       _dispose = dispose;
 
   factory AppDependencies.production({
     LocationProvider? location,
     NetworkRepository? network,
+    ChatRepository? chat,
     Future<void> Function()? disposeNetwork,
   }) {
     final selectedLocation = location ?? UnavailableLocationProvider();
@@ -43,6 +47,7 @@ final class AppDependencies {
       tracking: EmptyTrackingRepository(),
       location: selectedLocation,
       network: network ?? UnavailableNetworkRepository(),
+      chat: chat ?? UnavailableChatRepository(),
       offlineMaps: UnavailableOfflineMapsRepository(),
       settings: settings,
       mapRenderer: const FlutterMapRenderer(),
@@ -72,6 +77,7 @@ final class AppDependencies {
   final TrackingRepository tracking;
   final LocationProvider location;
   final NetworkRepository network;
+  final ChatRepository chat;
   final OfflineMapsRepository offlineMaps;
   final SettingsRepository settings;
   final MapRenderer mapRenderer;

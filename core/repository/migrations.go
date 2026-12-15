@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 func migrate(ctx context.Context, db *sql.DB) (err error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -33,6 +33,40 @@ func migrate(ctx context.Context, db *sql.DB) (err error) {
 			return fmt.Errorf("migration 1: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 1"); err != nil {
+			return err
+		}
+	}
+	if version < 2 {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE messages (
+			seq INTEGER PRIMARY KEY,
+			origin_id BLOB NOT NULL CHECK(length(origin_id) = 32),
+			destination_id BLOB NOT NULL CHECK(length(destination_id) = 32),
+			message_id BLOB NOT NULL CHECK(length(message_id) = 16),
+			text TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			stored_at INTEGER NOT NULL,
+			last_attempt_at INTEGER,
+			direction TEXT NOT NULL CHECK(direction IN ('out', 'in')),
+			status TEXT NOT NULL CHECK(
+				direction = 'in' AND status = 'received'
+				OR direction = 'out' AND status IN ('pending', 'unconfirmed', 'delivered')
+			),
+			last_error TEXT,
+			UNIQUE(origin_id, message_id)
+		)`); err != nil {
+			return fmt.Errorf("migration 2: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx,
+			"CREATE INDEX idx_messages_dialog_in ON messages(origin_id, seq)",
+		); err != nil {
+			return fmt.Errorf("migration 2: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx,
+			"CREATE INDEX idx_messages_dialog_out ON messages(destination_id, seq)",
+		); err != nil {
+			return fmt.Errorf("migration 2: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
 			return err
 		}
 	}

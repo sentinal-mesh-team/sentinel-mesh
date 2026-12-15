@@ -192,11 +192,10 @@ final class AuroraNetworkRepository implements NetworkRepository {
   }
 
   /// The failure text without Dart's `Bad state:` / `TimeoutException:` noise.
-  String _errorText(Object error) =>
-      error
-          .toString()
-          .replaceFirst(RegExp(r'^(Bad state|TimeoutException): '), '')
-          .trim();
+  String _errorText(Object error) => error
+      .toString()
+      .replaceFirst(RegExp(r'^(Bad state|TimeoutException): '), '')
+      .trim();
 
   Future<void> _refreshPower() async {
     if (_disposed) return;
@@ -470,6 +469,10 @@ final class AuroraNetworkRepository implements NetworkRepository {
     // a silent success.
     final failure = radioFailure ?? stop.goFailure;
     _phase = failure == null ? _Phase.idle : _Phase.failed;
+    _lifecycle = failure == null ? MeshLifecycle.idle : MeshLifecycle.failed;
+    // A successful stop resolves the state honestly: an earlier failure
+    // reason must not outlive it as a stale diagnosis.
+    _lastError = failure == null ? null : _errorText(failure);
     _rememberStopOutcome(stop.session, failure);
     stop.done.complete(failure);
     _snapshotTimer?.cancel();
@@ -481,10 +484,12 @@ final class AuroraNetworkRepository implements NetworkRepository {
     if (_stop != stop || stop.done.isCompleted) return;
     _stop = null;
     _phase = _Phase.failed;
+    _lifecycle = MeshLifecycle.failed;
     final timeout = TimeoutException(
       'Остановка сети превысила 15 секунд',
       _stopBudget,
     );
+    _lastError = _errorText(timeout);
     // A timeout is not a confirmed cleanup: later callbacks still report it.
     _rememberStopOutcome(stop.session, timeout);
     stop.done.complete(timeout);

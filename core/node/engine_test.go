@@ -135,7 +135,7 @@ func testNode(t *testing.T, name string) (*Engine, *memoryTransport, repository.
 		t.Fatal(err)
 	}
 	link := newMemoryTransport()
-	engine, err := New(db, link)
+	engine, err := New(db, db, link)
 	if err != nil {
 		t.Fatal(err)
 	}

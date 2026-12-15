@@ -27,7 +27,8 @@ symbols=$(readelf -Ws "$library")
   exit 1
 }
 for symbol in NetworkInitialize NetworkStart NetworkStop NetworkEmitEvent \
-  NetworkPollCommand NetworkCommandResult NetworkNeighbors NetworkLastError NetworkFree; do
+  NetworkPollCommand NetworkCommandResult NetworkNeighbors NetworkLastError NetworkFree \
+  ChatSend ChatRetry ChatMessages ChatConversations; do
   [[ "$symbols" =~ [[:space:]]${symbol}$|[[:space:]]${symbol}[[:space:]] ]] || {
     echo "Missing ${symbol} export." >&2
     exit 1

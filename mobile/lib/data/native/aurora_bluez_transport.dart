@@ -76,12 +76,18 @@ final class _Link {
 /// service/characteristic within the bounded wait: a bounded retry is
 /// scheduled instead of failing the whole local Mesh.
 final class _PeerServicesUnavailable implements Exception {
-  _PeerServicesUnavailable(this.device);
+  _PeerServicesUnavailable(this.device, {required this.servicesResolved});
 
   final DBusObjectPath device;
 
+  /// True when the peer reported ServicesResolved while the mesh
+  /// characteristic was still absent from its object tree.
+  final bool servicesResolved;
+
   @override
-  String toString() => 'GATT сервис соседа не найден (${device.value})';
+  String toString() => servicesResolved
+      ? 'GATT сервис соседа не найден после ServicesResolved (${device.value})'
+      : 'GATT сервис соседа не найден (${device.value})';
 }
 
 final class _Session {
@@ -175,9 +181,7 @@ final class AuroraBluezTransport implements BleTransport {
   /// Writes one diagnostics record into the device-side file sink (see
   /// [NetworkDiagnostics]) and keeps the in-memory copy for the getter.
   void _logDiagnostics(String message, {String? link, Object? error}) {
-    _diagnostics.add(
-      error == null ? message : '$message: $error',
-    );
+    _diagnostics.add(error == null ? message : '$message: $error');
     if (_diagnostics.length > 256) {
       _diagnostics.removeRange(0, _diagnostics.length - 256);
     }
@@ -220,6 +224,7 @@ final class AuroraBluezTransport implements BleTransport {
         (requireLiveLink && !link.alive)) {
       return;
     }
+    _logStage('event.${event.type.name}', link: link.id.value);
     _onEvent(session.launch, event);
   }
 
@@ -437,7 +442,9 @@ final class AuroraBluezTransport implements BleTransport {
   /// Tracks a remote call that was already sent: teardown waits for its
   /// settlement and then releases by the final registration flags.
   Future<void> _trackRemote(_Session session, Future<void> work) {
-    final settled = work.catchError((Object _) {});
+    // A client may expose a typed Future through Future<void>; explicitly
+    // map to void before swallowing its failure in the background tracker.
+    final settled = work.then<void>((_) {}, onError: (Object _) {});
     session.pendingRemote.add(settled);
     unawaited(
       settled.whenComplete(() => session.pendingRemote.remove(settled)),
@@ -647,8 +654,22 @@ final class AuroraBluezTransport implements BleTransport {
         if (interface == _deviceInterface) {
           final connected = changedProperties['Connected'];
           if (connected != null && !connected.asBoolean()) {
+            final oldLink = _liveLinkByPath(session, path.value);
+            final peer = oldLink?.role == _LinkRole.central
+                ? session.lastDeviceProperties[path.value]
+                : null;
             _centralAttemptCancelled(session, path);
             _deviceGone(session, path);
+            // BlueZ can keep the same device object and UUIDs after a drop.
+            // A known central peer must not depend on a new UUIDs signal.
+            if (peer != null) {
+              session.lastDeviceProperties[path.value] = peer;
+              _scheduleCentralRetry(
+                session,
+                path,
+                StateError('BLE peer disconnected'),
+              );
+            }
           }
           if (changedProperties.containsKey('UUIDs')) {
             _considerDevice(session, path, changedProperties);
@@ -710,17 +731,6 @@ final class AuroraBluezTransport implements BleTransport {
     return null;
   }
 
-  _Link? _livePeripheralLink(_Session session, String device) {
-    for (final link in session.links) {
-      if (link.alive &&
-          link.role == _LinkRole.peripheral &&
-          link.path == device) {
-        return link;
-      }
-    }
-    return null;
-  }
-
   void _considerDevice(
     _Session session,
     DBusObjectPath path,
@@ -746,10 +756,7 @@ final class AuroraBluezTransport implements BleTransport {
     final attempt = ++_connectSeq;
     session.centralAttempt = attempt;
     session.centralAttemptPath = path;
-    _logStage(
-      'central.attempt.begin',
-      link: path.value,
-    );
+    _logStage('central.attempt.begin', link: path.value);
     unawaited(
       _connectCentral(session, path, attempt).whenComplete(() {
         if (session.centralAttempt == attempt) {
@@ -824,6 +831,7 @@ final class AuroraBluezTransport implements BleTransport {
     DBusObjectPath device,
     int attempt,
   ) async {
+    var connectCompleted = false;
     try {
       try {
         await session.client.callMethod(
@@ -835,9 +843,11 @@ final class AuroraBluezTransport implements BleTransport {
       } on DBusMethodResponseException catch (error) {
         if (!error.toString().contains('AlreadyConnected')) rethrow;
       }
+      connectCompleted = true;
       if (!_attemptCurrent(session, attempt, device)) return;
       _checkCurrent(session);
       DBusObjectPath? characteristic;
+      var peerResolved = false;
       final deadline = _clock.now().add(const Duration(seconds: 10));
       while (_attemptCurrent(session, attempt, device) &&
           _clock.now().isBefore(deadline)) {
@@ -846,19 +856,34 @@ final class AuroraBluezTransport implements BleTransport {
         _checkCurrent(session);
         characteristic = _findPeerCharacteristic(session, device, objects);
         if (characteristic != null) break;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
+        // Explicit ServicesResolved observation: after the peer finished
+        // resolving, longer polling cannot reveal the characteristic. The
+        // bounded retry below re-checks the object tree instead.
+        final resolved =
+            objects[device]?[_deviceInterface]?['ServicesResolved']
+                ?.asBoolean() ??
+            false;
+        if (resolved && !peerResolved) {
+          peerResolved = true;
+          _logStage(
+            'central.services.resolved',
+            link: device.value,
+            error: 'mesh characteristic not found yet',
+          );
+          break;
+        }
+        await _wait(const Duration(milliseconds: 250));
         if (!_attemptCurrent(session, attempt, device)) return;
         _checkCurrent(session);
       }
       if (!_attemptCurrent(session, attempt, device) ||
           characteristic == null) {
-        // Bounded: the peer may still be resolving its GATT database.
-        throw _PeerServicesUnavailable(device);
+        // Bounded: an unresolved peer may still finish resolving; a resolved
+        // peer without the characteristic is retried a bounded number of
+        // times in case its object tree lagged behind the property.
+        throw _PeerServicesUnavailable(device, servicesResolved: peerResolved);
       }
-      _logStage(
-        'central.characteristic.found',
-        link: characteristic.value,
-      );
+      _logStage('central.characteristic.found', link: characteristic.value);
       try {
         await session.client.callMethod(
           characteristic,
@@ -866,10 +891,7 @@ final class AuroraBluezTransport implements BleTransport {
           'StartNotify',
           [],
         );
-        _logStage(
-          'central.startnotify.ok',
-          link: characteristic.value,
-        );
+        _logStage('central.startnotify.ok', link: characteristic.value);
       } on Object catch (error) {
         _logStage(
           'central.startnotify.fail',
@@ -884,6 +906,14 @@ final class AuroraBluezTransport implements BleTransport {
         return;
       }
       _checkCurrent(session);
+      // An incoming write may already have opened this physical link while
+      // StartNotify was pending. Keep its identity and partially read packet.
+      final existing = _liveLinkByPath(session, device.value);
+      if (existing != null) {
+        session.centralRetries.remove(device.value);
+        _logStage('central.existing-link-retained', link: existing.id.value);
+        return;
+      }
       final link = _openLink(session, _LinkRole.central, device.value)
         ..peerCharacteristic = characteristic;
       session.centralRetries.remove(device.value);
@@ -892,10 +922,7 @@ final class AuroraBluezTransport implements BleTransport {
         link,
         TransportEvent(TransportEventType.connected, link.id),
       );
-      _logStage(
-        'central.connected-published',
-        link: link.id.value,
-      );
+      _logStage('central.connected-published', link: link.id.value);
     } on _TransportAborted {
       return;
     } on _PeerServicesUnavailable catch (error) {
@@ -909,7 +936,24 @@ final class AuroraBluezTransport implements BleTransport {
     } catch (error) {
       // The cause stays observable for diagnostics without fabricating a
       // SendFailed for a link that was never opened.
-      _logDiagnostics('central connect failed', link: device.value, error: error);
+      _logDiagnostics(
+        'central connect failed',
+        link: device.value,
+        error: error,
+      );
+      // A reply timeout does not cancel BlueZ's Connect: the next call may
+      // report InProgress before that same connection eventually settles.
+      // Reuse the bounded retry policy, but never revive a stopped attempt
+      // or retry a later StartNotify failure as though Connect had failed.
+      final transientConnectFailure =
+          error is TimeoutException ||
+          (error is DBusMethodResponseException &&
+              error.toString().contains('org.bluez.Error.InProgress'));
+      if (!connectCompleted &&
+          transientConnectFailure &&
+          _attemptCurrent(session, attempt, device)) {
+        _scheduleCentralRetry(session, device, error);
+      }
       if (session.centralAttempt == attempt) session.centralAttempt = null;
     }
   }
@@ -931,6 +975,14 @@ final class AuroraBluezTransport implements BleTransport {
     return null;
   }
 
+  /// Controlled wait: FakeClock in tests fires it via elapse, the system
+  /// clock uses real timers. Waiting is a resolvable timeout, not an abort.
+  Future<void> _wait(Duration duration) {
+    final completer = Completer<void>();
+    _clock.timer(duration, completer.complete);
+    return completer.future;
+  }
+
   /// Opens a fresh physical link for [path], retiring any earlier link that
   /// used the same path so late bytes cannot cross links.
   _Link _openLink(_Session session, _LinkRole role, String path) {
@@ -949,7 +1001,9 @@ final class AuroraBluezTransport implements BleTransport {
     int mtu,
   ) async {
     if (!_isCurrent(session)) return;
-    var link = _livePeripheralLink(session, device);
+    // A peer can initiate GATT at the same time as us. Its writes belong
+    // to the existing physical connection, regardless of our send direction.
+    var link = _liveLinkByPath(session, device);
     if (link == null) {
       // One Peripheral link limit: a second peer is rejected without a link
       // or an assembler buffer.
@@ -1058,6 +1112,7 @@ final class AuroraBluezTransport implements BleTransport {
           );
         }
       }
+      _logStage('packet.sent', link: target.id.value);
     } finally {
       timer.cancel();
     }
@@ -1072,7 +1127,7 @@ final class AuroraBluezTransport implements BleTransport {
     Completer<void> expiry,
   ) {
     final pending = work();
-    unawaited(pending.catchError((Object _) {}));
+    unawaited(pending.then<void>((_) {}, onError: (Object _) {}));
     return Future.any<void>([
       pending,
       expiry.future.then<void>((_) {

@@ -1,6 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../app/providers.dart';
+import '../../../domain/models/chat_conversation.dart';
+import '../../../domain/models/network_snapshot.dart';
 import '../../../presentation/adaptive_layout.dart';
 import '../../../presentation/material.dart';
 import '../../../presentation/widgets.dart';
@@ -108,17 +111,33 @@ class NetworkScreen extends ConsumerWidget {
         ),
       ],
       secondary: [
-        const SectionTitle('Состояние подключения'),
+        const SectionTitle('Состояние Mesh'),
         StatusBanner(
-          icon: state.transportActive
-              ? Icons.check_circle_outline
-              : Icons.portable_wifi_off_rounded,
-          text: state.transportActive
-              ? 'Транспорт включён'
-              : state.available
-              ? 'Транспорт выключен'
-              : 'Сеть недоступна: транспорт не реализован',
+          icon: switch (state.lifecycle) {
+            MeshLifecycle.running => Icons.check_circle_outline,
+            MeshLifecycle.failed => Icons.error_outline,
+            MeshLifecycle.starting ||
+            MeshLifecycle.stopping => Icons.hourglass_top_rounded,
+            _ => Icons.portable_wifi_off_rounded,
+          },
+          text: switch (state.lifecycle) {
+            MeshLifecycle.unavailable =>
+              'Сеть недоступна: транспорт не подключён',
+            MeshLifecycle.idle => 'Mesh выключен',
+            MeshLifecycle.starting => 'Mesh запускается…',
+            MeshLifecycle.running => 'Mesh работает: локальный транспорт готов',
+            MeshLifecycle.stopping => 'Mesh останавливается…',
+            MeshLifecycle.failed => 'Последний переход Mesh завершился ошибкой',
+          },
         ),
+        if (state.lastError != null)
+          SurfaceCard(child: Text('Причина: ${state.lastError}')),
+        if (state.lifecycle == MeshLifecycle.running)
+          const SurfaceCard(
+            child: Text(
+              'Транспорт готов: это не означает наличие обнаруженных участников.',
+            ),
+          ),
         SectionTitle('Обнаруженные участники · ${discovered.length}'),
         if (discovered.isEmpty)
           const SurfaceCard(child: Text('Обнаруженных участников нет.'))
@@ -132,9 +151,57 @@ class NetworkScreen extends ConsumerWidget {
                   leading: PeerAvatar(peer: peer),
                   title: Text(peer.title),
                   subtitle: Text(peer.id.short),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => context.go('/network/chat/${peer.id.value}'),
                 ),
               ),
             ),
+        _SavedConversations(
+          neighborIds: {for (final peer in discovered) peer.id.value},
+        ),
+      ],
+    );
+  }
+}
+
+/// Saved dialogues stay reachable even when the participant is offline;
+/// the union with live neighbours happens on the screen only.
+final class _SavedConversations extends ConsumerWidget {
+  const _SavedConversations({required this.neighborIds});
+
+  final Set<String> neighborIds;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final conversations = ref.watch(savedChatConversationsProvider).value;
+    final offline = [
+      for (final conversation in conversations ?? const <ChatConversation>[])
+        if (!neighborIds.contains(conversation.peerNodeId)) conversation,
+    ];
+    if (offline.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionTitle('Сохранённые диалоги'),
+        for (final conversation in offline)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: SurfaceCard(
+              padding: EdgeInsets.zero,
+              child: ListTile(
+                leading: const Icon(Icons.chat_bubble_outline_rounded),
+                title: Text('${conversation.peerNodeId.substring(0, 12)}…'),
+                subtitle: Text(
+                  conversation.lastMessage.text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () =>
+                    context.go('/network/chat/${conversation.peerNodeId}'),
+              ),
+            ),
+          ),
       ],
     );
   }

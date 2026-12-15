@@ -6,6 +6,7 @@ import 'package:mobile/core/network_ffi_models.dart';
 import 'package:mobile/data/native/aurora_bluez_transport.dart';
 import 'package:mobile/data/native/aurora_network_repository.dart';
 import 'package:mobile/data/native/ble_transport.dart';
+import 'package:mobile/domain/models/network_snapshot.dart';
 
 import 'support/ble_lifecycle/fake_bluez_client.dart';
 import 'support/ble_lifecycle/fake_clock.dart';
@@ -1059,5 +1060,41 @@ void main() {
       'the connect cause is observable through the repository',
     );
     expect(events, isEmpty, reason: 'no link, no events, no fake SendFailed');
+  });
+
+  test('успешный и ошибочный STOP дают честный lifecycle и причину', () async {
+    await repository.setEnabled(true);
+    var snapshot = await repository.watch().first;
+    expect(snapshot.lifecycle, MeshLifecycle.running);
+    expect(snapshot.lastError, isNull);
+
+    // Успешная остановка: экран не может остаться в stopping.
+    await repository.setEnabled(false);
+    snapshot = await repository.watch().first;
+    expect(snapshot.lifecycle, MeshLifecycle.idle);
+    expect(snapshot.lastError, isNull);
+
+    // Ошибка очистки радио: failed с сохранённой причиной.
+    radio.stopError = StateError('UnregisterApplication отверг вызов');
+    await repository.setEnabled(true);
+    await expectLater(repository.setEnabled(false), throwsStateError);
+    snapshot = await repository.watch().first;
+    expect(snapshot.lifecycle, MeshLifecycle.failed);
+    expect(snapshot.lastError, contains('UnregisterApplication'));
+
+    // Повторная успешная остановка решает состояние: прежняя причина
+    // не должна переживать её как устаревший диагноз.
+    radio.stopError = null;
+    await repository.setEnabled(false);
+    snapshot = await repository.watch().first;
+    expect(snapshot.lifecycle, MeshLifecycle.idle);
+    expect(snapshot.lastError, isNull,
+        reason: 'успешный STOP обязан очищать прежнюю причину');
+
+    // Повторное успешное включение остаётся без причины.
+    await repository.setEnabled(true);
+    snapshot = await repository.watch().first;
+    expect(snapshot.lifecycle, MeshLifecycle.running);
+    expect(snapshot.lastError, isNull);
   });
 }

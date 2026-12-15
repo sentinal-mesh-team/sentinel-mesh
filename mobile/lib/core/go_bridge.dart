@@ -42,6 +42,9 @@ class GoBridge {
   NetworkBridge? _network;
   NetworkBridge get network => _network ??= NetworkBridge(_library);
 
+  /// The chat bridge shares the same loaded library and its lifecycle.
+  DynamicLibrary get library => _library;
+
   late final InitializeDart _initialize;
   late final ShutdownDart _shutdown;
   late final GetLocalProfileDart _getLocalProfile;

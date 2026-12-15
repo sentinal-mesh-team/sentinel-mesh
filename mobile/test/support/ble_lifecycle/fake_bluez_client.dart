@@ -56,8 +56,26 @@ final class FakeBluezClient implements BluezClient {
     };
   }
 
+  /// Models the runtime Future type returned by the real D-Bus library,
+  /// even when the caller exposes it through a `Future<void>` interface.
+  bool typedMethodReplies = false;
+
   @override
   Future<void> callMethod(
+    DBusObjectPath path,
+    String interface,
+    String method,
+    List<DBusValue> values,
+  ) {
+    final pending = _callMethod(path, interface, method, values);
+    return typedMethodReplies
+        ? pending.then<DBusMethodSuccessResponse>(
+            (_) => DBusMethodSuccessResponse(),
+          )
+        : pending;
+  }
+
+  Future<void> _callMethod(
     DBusObjectPath path,
     String interface,
     String method,
@@ -129,7 +147,11 @@ final class FakeBluezClient implements BluezClient {
   }
 
   /// Adds a remote peer advertising the mesh service UUID.
-  void addPeerDevice({DBusObjectPath? path, bool connected = false}) {
+  void addPeerDevice({
+    DBusObjectPath? path,
+    bool connected = false,
+    bool? servicesResolved,
+  }) {
     final devicePath = path ?? DBusObjectPath(fakePeerDevicePath);
     objects[devicePath] = {
       _deviceInterface: {
@@ -138,6 +160,8 @@ final class FakeBluezClient implements BluezClient {
           'c0e0a4f0-8d75-4f4a-a111-25a4a8f31932',
         ]),
         'Connected': DBusBoolean(connected),
+        if (servicesResolved != null)
+          'ServicesResolved': DBusBoolean(servicesResolved),
       },
     };
   }

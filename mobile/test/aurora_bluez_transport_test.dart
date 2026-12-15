@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dbus/dbus.dart';
@@ -9,6 +10,7 @@ import 'package:mobile/data/native/aurora_bluez_transport.dart';
 import 'package:mobile/data/native/ble_frames.dart';
 import 'package:mobile/data/native/ble_transport.dart';
 import 'package:mobile/data/native/bluez_client.dart';
+import 'package:mobile/data/native/network_diagnostics.dart';
 
 import 'support/ble_lifecycle/fake_bluez_client.dart';
 import 'support/ble_lifecycle/fake_clock.dart';
@@ -62,6 +64,106 @@ void main() {
     );
   }
 
+  Future<void> expectNoUnhandled(Future<void> Function() action) async {
+    final uncaught = <Object>[];
+    final done = Completer<void>();
+    Object? actionFailure;
+    runZonedGuarded(() async {
+      try {
+        await action();
+      } catch (error) {
+        actionFailure = error;
+      } finally {
+        done.complete();
+      }
+    }, (error, stack) => uncaught.add(error));
+    await done.future;
+    expect(actionFailure, isNull);
+    expect(uncaught, isEmpty);
+  }
+
+  test('typed D-Bus registration failure keeps its original error', () async {
+    await expectNoUnhandled(() async {
+      client.typedMethodReplies = true;
+      client.callErrors['RegisterAdvertisement'] = StateError(
+        'advertising refused',
+      );
+      await expectLater(transport.start(launch), throwsStateError);
+      await settle();
+    });
+    expect(client.methodCalls, contains('UnregisterApplication'));
+    await transport.stop();
+  });
+
+  test(
+    'typed D-Bus send failure creates no unhandled catchError error',
+    () async {
+      await expectNoUnhandled(() async {
+        client.typedMethodReplies = true;
+        await startTransport();
+        client.callErrors['WriteValue'] = StateError('write refused');
+        await expectLater(
+          transport.send(
+            events.first.connection,
+            Uint8List.fromList([1, 2, 3]),
+          ),
+          throwsStateError,
+        );
+        await settle();
+        await transport.stop();
+      });
+    },
+  );
+
+  test('Connect timeout retries without a new discovery signal', () async {
+    client.addPeerDevice();
+    client.addPeerCharacteristic();
+    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
+    await transport.start(launch);
+    await settle();
+    expect(events, isEmpty);
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+
+    clock.elapse(const Duration(seconds: 3));
+    await pumpUntil(
+      () => events.any((event) => event.type == TransportEventType.connected),
+    );
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(2));
+    await transport.stop();
+  });
+
+  test('STOP cancels the retry after a Connect timeout', () async {
+    client.addPeerDevice();
+    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
+    await transport.start(launch);
+    await settle();
+    await transport.stop();
+    clock.elapse(const Duration(seconds: 30));
+    await settle();
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+    expect(events, isEmpty);
+  });
+
+  test('Connect timeout and InProgress share a finite retry limit', () async {
+    client.addPeerDevice();
+    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
+    await transport.start(launch);
+    await settle();
+    for (var retry = 0; retry < 2; retry++) {
+      client.callErrors['Connect'] = DBusMethodResponseException(
+        DBusMethodErrorResponse('org.bluez.Error.InProgress', []),
+      );
+      clock.elapse(const Duration(seconds: 3));
+      await settle();
+    }
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(3));
+    clock.elapse(const Duration(seconds: 30));
+    await settle();
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(3));
+    expect(events, isEmpty);
+    await transport.stop();
+  });
+
   test(
     'a discovered peer connects and reports Connected before Received',
     () async {
@@ -92,6 +194,123 @@ void main() {
       );
     },
   );
+
+  Future<void> peerWrites(Uint8List packet) async {
+    final characteristic = client.registeredObjects
+        .whereType<MeshGattCharacteristic>()
+        .single;
+    for (final frame in BleFrames.split(packet)) {
+      final reply = await characteristic.handleMethodCall(
+        DBusMethodCall(
+          sender: null,
+          interface: 'org.bluez.GattCharacteristic1',
+          name: 'WriteValue',
+          values: [
+            DBusArray.byte(frame),
+            DBusDict.stringVariant({
+              'device': DBusObjectPath(fakePeerDevicePath),
+            }),
+          ],
+        ),
+      );
+      expect(reply, isA<DBusMethodSuccessResponse>());
+    }
+  }
+
+  test('incoming writes preserve an established central link', () async {
+    await startTransport();
+    final connection = events.first.connection;
+    final packet = Uint8List.fromList(List.generate(120, (i) => i));
+    await peerWrites(packet);
+    expect(
+      events.where((event) => event.type == TransportEventType.connected),
+      hasLength(1),
+    );
+    expect(
+      events.where((event) => event.type == TransportEventType.disconnected),
+      isEmpty,
+    );
+    final received = events.lastWhere(
+      (event) => event.type == TransportEventType.received,
+    );
+    expect(received.connection, connection);
+    expect(received.data, packet);
+    await transport.send(connection, packet);
+    await transport.stop();
+  });
+
+  test(
+    'late StartNotify preserves an already receiving peripheral link',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callGates['StartNotify'] = Deferred();
+      await transport.start(launch);
+      await pumpUntil(() => client.called('StartNotify'));
+      final packet = Uint8List.fromList(List.generate(40, (i) => i));
+      await peerWrites(packet);
+      final connection = events.first.connection;
+      expect(connection.value, startsWith('peripheral:'));
+      client.callGates['StartNotify']!.complete();
+      await settle();
+      expect(
+        events.where((event) => event.type == TransportEventType.connected),
+        hasLength(1),
+      );
+      expect(
+        events.where((event) => event.type == TransportEventType.disconnected),
+        isEmpty,
+      );
+      await peerWrites(packet);
+      expect(events.last.connection, connection);
+      await transport.stop();
+    },
+  );
+
+  test('a disconnected central peer retries without a changed UUID', () async {
+    await startTransport();
+    final first = events.first.connection;
+    client.emit(
+      BluezPropertiesChanged(
+        DBusObjectPath(fakePeerDevicePath),
+        'org.bluez.Device1',
+        {'Connected': DBusBoolean(false)},
+      ),
+    );
+    await pumpUntil(
+      () =>
+          events.any((event) => event.type == TransportEventType.disconnected),
+    );
+    clock.elapse(const Duration(seconds: 3));
+    await pumpUntil(
+      () =>
+          events
+              .where((event) => event.type == TransportEventType.connected)
+              .length ==
+          2,
+    );
+    expect(events.last.connection.value, isNot(first.value));
+    await transport.stop();
+  });
+
+  test('STOP cancels reconnect scheduled by a physical disconnect', () async {
+    await startTransport();
+    client.emit(
+      BluezPropertiesChanged(
+        DBusObjectPath(fakePeerDevicePath),
+        'org.bluez.Device1',
+        {'Connected': DBusBoolean(false)},
+      ),
+    );
+    await pumpUntil(
+      () =>
+          events.any((event) => event.type == TransportEventType.disconnected),
+    );
+    await transport.stop();
+    clock.elapse(const Duration(seconds: 30));
+    await settle();
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+  });
 
   test('a reconnect to the same path opens a new link with a new ID', () async {
     await startTransport();
@@ -540,6 +759,225 @@ void main() {
       (e) => e.type == TransportEventType.disconnected,
     );
     expect(disconnected.connection, events.first.connection);
+  });
+
+  test(
+    'a resolved peer without the mesh characteristic is polled a bounded number of times',
+    () async {
+      client.addPeerDevice(servicesResolved: true);
+
+      await transport.start(launch);
+      // The start scan plus the first attempt poll; the attempt breaks on
+      // ServicesResolved instead of waiting the whole deadline.
+      await pumpUntil(
+        () =>
+            client.methodCalls
+                .where((call) => call == 'GetManagedObjects')
+                .length >=
+            2,
+      );
+      int polls() => client.methodCalls
+          .where((call) => call == 'GetManagedObjects')
+          .length;
+      // Wait until each attempt has actually scheduled its retry before
+      // advancing fake time; counting a poll does not await its continuation.
+      await pumpUntil(() => clock.hasPendingTimers);
+      clock.elapse(const Duration(seconds: 3));
+      await pumpUntil(() => clock.hasPendingTimers);
+      clock.elapse(const Duration(seconds: 3));
+      await pumpUntil(
+        () => transport.diagnostics.any(
+          (message) => message.contains('central retry limit reached'),
+        ),
+      );
+      final plateau = polls();
+      expect(
+        plateau,
+        lessThan(8),
+        reason: 'the wait must break on ServicesResolved',
+      );
+      clock.elapse(const Duration(seconds: 30));
+      await settle();
+      expect(
+        polls(),
+        plateau,
+        reason: 'retries are bounded: no further polls after the limit',
+      );
+      expect(
+        events.where((event) => event.type == TransportEventType.connected),
+        isEmpty,
+        reason: 'no Connected without the mesh characteristic',
+      );
+      expect(client.methodCalls, isNot(contains('StartNotify')));
+      await transport.stop();
+    },
+  );
+
+  test(
+    'a characteristic that appears once ServicesResolved flips still connects',
+    () async {
+      client.addPeerDevice(servicesResolved: false);
+      await transport.start(launch);
+      // The first attempt poll sees neither the characteristic nor the
+      // resolution and schedules a controlled 250 ms wait.
+      await pumpUntil(
+        () =>
+            client.methodCalls
+                .where((call) => call == 'GetManagedObjects')
+                .length >=
+            2,
+      );
+      client.addPeerCharacteristic();
+      client.objects[DBusObjectPath(
+        fakePeerDevicePath,
+      )]?['org.bluez.Device1']?['ServicesResolved'] = DBusBoolean(
+        true,
+      );
+      // The attempt's in-flight snapshot predates the flip: its next
+      // controlled wait re-polls the tree, which now holds the
+      // characteristic, and the peer connects.
+      for (var round = 0; round < 6; round++) {
+        clock.elapse(const Duration(seconds: 1));
+        await settle();
+        if (events.any((event) => event.type == TransportEventType.connected)) {
+          break;
+        }
+      }
+      await pumpUntil(
+        () => events.any((event) => event.type == TransportEventType.connected),
+        'the late characteristic must complete the connection',
+      );
+      expect(events.first.type, TransportEventType.connected);
+      await transport.stop();
+    },
+  );
+
+  test(
+    'a failed StartNotify publishes no Connected and stays diagnosable',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callErrors['StartNotify'] = StateError('permission rejected');
+
+      await transport.start(launch);
+      await pumpUntil(() => client.methodCalls.contains('StartNotify'));
+      await settle();
+
+      expect(
+        events,
+        isEmpty,
+        reason: 'Connected requires a successful StartNotify',
+      );
+      expect(transport.diagnostics.join('\n'), contains('permission rejected'));
+      await transport.stop();
+    },
+  );
+
+  test(
+    'STOP during the services wait finishes promptly and publishes no Connected',
+    () async {
+      client.addPeerDevice(servicesResolved: false);
+      await transport.start(launch);
+      expect(client.methodCalls, contains('StartDiscovery'));
+
+      await transport.stop().timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(client.closed, isTrue);
+      expect(
+        events.where((event) => event.type == TransportEventType.connected),
+        isEmpty,
+        reason: 'the invalidated attempt must not publish Connected',
+      );
+    },
+  );
+
+  test(
+    'a StopDiscovery timeout is logged as an unconfirmed release and the bus still closes',
+    () async {
+      final dir = Directory.systemTemp.createTempSync(
+        'sentinel-diag-transport',
+      );
+      addTearDown(() => dir.deleteSync(recursive: true));
+      NetworkDiagnostics.configure('${dir.path}/network_diagnostics.log');
+
+      await startTransport();
+      client.callErrors['StopDiscovery'] = TimeoutException(
+        'discovery stop timed out',
+        const Duration(seconds: 8),
+      );
+
+      await expectLater(
+        transport.stop(),
+        throwsA(isA<BleLifecycleException>()),
+      );
+      expect(
+        client.closed,
+        isTrue,
+        reason: 'the owned bus closes even when a cleanup step failed',
+      );
+      await NetworkDiagnostics.flush();
+      final log = File(
+        '${dir.path}/network_diagnostics.log',
+      ).readAsStringSync();
+      expect(log, contains('stop.discovery.timeout'));
+      expect(log, contains('release unconfirmed'));
+    },
+  );
+
+  test('three ordinary START/STOP cycles stay bounded', () async {
+    for (var cycle = 1; cycle <= 3; cycle++) {
+      // Count only the Connected of this generation: a flag over all
+      // events would stay true from the previous cycle.
+      final connectedBefore = events
+          .where((event) => event.type == TransportEventType.connected)
+          .length;
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      await transport.start(launch);
+      await pumpUntil(
+        () =>
+            events
+                .where((event) => event.type == TransportEventType.connected)
+                .length >
+            connectedBefore,
+        'cycle $cycle must connect its own generation',
+      );
+      expect(transport.heldLinks, 1);
+      await transport.stop();
+      expect(transport.heldLinks, 0, reason: 'cycle $cycle releases its links');
+    }
+    expect(client.closeCalls, 3, reason: 'every generation closes its own bus');
+    expect(
+      client.methodCalls.where((call) => call == 'StartDiscovery'),
+      hasLength(3),
+    );
+    expect(
+      client.methodCalls.where((call) => call == 'StopDiscovery'),
+      hasLength(3),
+    );
+  });
+
+  test('stop releases only its own discovery session', () async {
+    await startTransport();
+    client.objects[DBusObjectPath(
+      fakeAdapterPath,
+    )]?['org.bluez.Device1']?['Discovering'] = DBusBoolean(
+      true,
+    );
+
+    await transport.stop();
+
+    expect(
+      client.methodCalls.where((call) => call == 'StopDiscovery'),
+      hasLength(1),
+      reason: 'one StopDiscovery releases our own session only',
+    );
+    expect(
+      client.setProperties.where((change) => change.$2 == 'Powered'),
+      isEmpty,
+      reason: 'stop must not touch the adapter power of other clients',
+    );
   });
 }
 

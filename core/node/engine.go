@@ -1,5 +1,6 @@
-// Package node manages directly connected, HELLO-identified neighbours.
-// Message delivery, routing and topology propagation are intentionally absent.
+// Package node manages directly connected, HELLO-identified neighbours and
+// direct chat delivery (DATA/ACK) with local persistence. Routing beyond one
+// hop and topology propagation are intentionally absent.
 package node
 
 import (
@@ -47,6 +48,7 @@ type linkState struct {
 
 type Engine struct {
 	source    ProfileSource
+	store     MessageStore
 	transport transport.Transport
 
 	lifecycle sync.Mutex
@@ -58,11 +60,11 @@ type Engine struct {
 	done      chan struct{}
 }
 
-func New(source ProfileSource, link transport.Transport) (*Engine, error) {
-	if source == nil || link == nil {
-		return nil, errors.New("profile source and transport are required")
+func New(source ProfileSource, store MessageStore, link transport.Transport) (*Engine, error) {
+	if source == nil || store == nil || link == nil {
+		return nil, errors.New("profile source, message store and transport are required")
 	}
-	return &Engine{source: source, transport: link}, nil
+	return &Engine{source: source, store: store, transport: link}, nil
 }
 
 func (e *Engine) Start(ctx context.Context) error {
@@ -167,7 +169,7 @@ func (e *Engine) handle(ctx context.Context, event transport.Event) {
 		delete(e.links, event.Connection)
 		e.mu.Unlock()
 	case transport.Received:
-		e.received(event.Connection, event.Data)
+		e.received(ctx, event.Connection, event.Data)
 	case transport.SendFailed:
 		if event.Err == nil {
 			e.record(errors.New("transport reported send failure without error"))
@@ -212,7 +214,7 @@ func (e *Engine) connected(ctx context.Context, connection transport.ConnectionI
 	}
 }
 
-func (e *Engine) received(connection transport.ConnectionID, frame []byte) {
+func (e *Engine) received(ctx context.Context, connection transport.ConnectionID, frame []byte) {
 	e.mu.RLock()
 	link, known := e.links[connection]
 	localID := e.profile.ID
@@ -226,12 +228,43 @@ func (e *Engine) received(connection transport.ConnectionID, frame []byte) {
 		e.record(fmt.Errorf("receive on %q: %w", connection, err))
 		return
 	}
-	if packet.Type != protocol.HelloType {
-		if !link.id.Valid() {
-			e.record(fmt.Errorf("%w: packet before HELLO", ErrUnknownLink))
-		}
-		return // DATA, ACK and TOPOLOGY handling begins in later milestones.
+	if packet.Type == protocol.HelloType {
+		e.hello(connection, link, localID, packet)
+		return
 	}
+	// DATA and ACK are only meaningful from an identified neighbour; SQL
+	// work and transport sends happen without holding the Engine mutex.
+	if !link.id.Valid() {
+		e.record(fmt.Errorf("%w: packet before HELLO", ErrUnknownLink))
+		return
+	}
+	if packet.Origin != link.id {
+		e.record(fmt.Errorf("%w: origin %s is not the link peer", ErrUnknownLink, packet.Origin))
+		return
+	}
+	if packet.Destination != localID {
+		e.record(fmt.Errorf("%w: packet for another destination", protocol.ErrInvalidPacket))
+		return
+	}
+	if packet.HopLimit != 1 {
+		e.record(fmt.Errorf("%w: direct chat requires hop limit 1", protocol.ErrInvalidPacket))
+		return
+	}
+	switch packet.Type {
+	case protocol.DataType:
+		e.data(ctx, connection, packet, localID)
+	case protocol.AckType:
+		e.ack(ctx, packet)
+	default:
+		e.record(fmt.Errorf("%w: type %d from a neighbour", protocol.ErrInvalidPacket, packet.Type))
+	}
+}
+
+// hello binds the link to the claimed NodeID after a valid HELLO.
+func (e *Engine) hello(
+	connection transport.ConnectionID, link linkState, localID identity.NodeID,
+	packet protocol.Packet,
+) {
 	if packet.Origin == localID {
 		e.record(errors.New("peer claimed local NodeID"))
 		return
@@ -247,6 +280,69 @@ func (e *Engine) received(connection transport.ConnectionID, frame []byte) {
 		}
 	}
 	e.mu.Unlock()
+}
+
+// data stores the incoming message and only after a committed save answers
+// with an ACK. A storage failure leaves the message unacknowledged.
+func (e *Engine) data(
+	ctx context.Context, connection transport.ConnectionID,
+	packet protocol.Packet, localID identity.NodeID,
+) {
+	_, duplicate, err := e.store.SaveIncomingChat(ctx, repository.ChatMessage{
+		OriginID: packet.Origin, DestinationID: localID,
+		MessageID: packet.Data.MessageID, Text: packet.Data.Text,
+		CreatedAtUnixMS: packet.Data.CreatedAtUnixMS,
+		StoredAtUnixMS:  time.Now().UnixMilli(),
+		Direction:       repository.ChatIncoming, Status: repository.ChatStatusReceived,
+	})
+	if err != nil {
+		e.record(fmt.Errorf("store incoming message: %w", err))
+		return
+	}
+	// A repeated DATA is answered with the same ACK again; nothing new is
+	// stored and the duplicate flag stays observable to future debugging.
+	_ = duplicate
+	id, err := protocol.NewPacketID()
+	if err != nil {
+		e.record(fmt.Errorf("create ACK ID: %w", err))
+		return
+	}
+	ack, err := protocol.Encode(protocol.Packet{
+		Version: protocol.Version, ID: id, Origin: localID,
+		Destination: packet.Origin, Type: protocol.AckType, HopLimit: 1,
+		Ack: &protocol.Ack{MessageID: packet.Data.MessageID},
+	})
+	if err != nil {
+		e.record(fmt.Errorf("encode ACK: %w", err))
+		return
+	}
+	if err := e.transport.Send(ctx, connection, ack); err != nil {
+		e.record(fmt.Errorf("send ACK on %q: %w", connection, err))
+	}
+}
+
+// ack marks the peer-confirmed outgoing message delivered. A foreign or
+// unknown ACK never changes the history.
+func (e *Engine) ack(ctx context.Context, packet protocol.Packet) {
+	confirmed, err := e.store.MarkChatDelivered(ctx, packet.Origin, packet.Ack.MessageID)
+	if err != nil {
+		e.record(fmt.Errorf("confirm delivery: %w", err))
+		return
+	}
+	if !confirmed {
+		e.record(fmt.Errorf("%w: no matching outgoing message for ACK", ErrUnknownLink))
+	}
+}
+
+// LinkFor returns one deterministic connection of an identified neighbour:
+// the same choice as Neighbors() makes for that NodeID.
+func (e *Engine) LinkFor(peer identity.NodeID) (transport.ConnectionID, bool) {
+	for _, neighbor := range e.Neighbors() {
+		if neighbor.NodeID == peer {
+			return neighbor.Connection, true
+		}
+	}
+	return "", false
 }
 
 // Neighbors returns one snapshot per logical NodeID, even if it has several

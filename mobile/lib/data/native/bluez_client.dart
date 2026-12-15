@@ -97,8 +97,10 @@ final class SystemBluezClient implements BluezClient {
     String interface,
     String method,
     List<DBusValue> values,
-  ) {
-    return _bus
+  ) async {
+    // Await explicitly: returning the typed D-Bus Future through Future<void>
+    // preserves its runtime result type and breaks void catchError handlers.
+    await _bus
         .callMethod(
           destination: 'org.bluez',
           path: path,
@@ -117,9 +119,7 @@ final class SystemBluezClient implements BluezClient {
     String name,
   ) {
     final object = DBusRemoteObject(_bus, name: 'org.bluez', path: path);
-    return object
-        .getProperty(interface, name)
-        .timeout(callTimeout);
+    return object.getProperty(interface, name).timeout(callTimeout);
   }
 
   @override
@@ -130,9 +130,7 @@ final class SystemBluezClient implements BluezClient {
     DBusValue value,
   ) {
     final object = DBusRemoteObject(_bus, name: 'org.bluez', path: path);
-    return object
-        .setProperty(interface, name, value)
-        .timeout(callTimeout);
+    return object.setProperty(interface, name, value).timeout(callTimeout);
   }
 
   @override
