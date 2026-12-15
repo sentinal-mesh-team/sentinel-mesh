@@ -224,6 +224,11 @@ readelf -Ws .build/sentinel/aurora/armv7hl/release/libsentinel_core.so
 - `task mobile:build:aurora` не нашёл RPM для версии target: проверьте
   конфигурацию Flutter-Aurora. Flutter и Go должны использовать один выпуск
   SDK. В проверенном сценарии Flutter пишет в `bt_5.2.1`.
+- Flutter-Aurora 3.41.4 и обычный Flutter 3.47.5 закрепляют разные версии
+  тестового `matcher` (0.12.19 и 0.12.20). Прямая dev-зависимость должна
+  допускать обе SDK-версии; существующий `^0.12.19` использует явный pub.dev.
+  Учитывай отдельный `aurora_pubspec.lock` и корни package_config, а не только
+  наличие распакованного пакета в другом pub-кэше.
 - Если после Aurora-сборки обычный `flutter test` сообщает о несовместимых
   Flutter SDK, выполните `flutter pub get` обычным Flutter; перед следующей
   Aurora-сборкой снова подготовьте зависимости Aurora Flutter.

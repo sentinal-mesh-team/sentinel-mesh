@@ -13,3 +13,4 @@
 | NET-20261215-004 | Запуск Mesh восстановлен перезапуском Bluetooth; advertising/discovery успешны на двух планшетах | completed | 2026-12-15T20:46:59+03:00 | [completed/NET-20261215-004.md](completed/NET-20261215-004.md) |
 | NET-20261215-005 | Пауза: +11 установлена; Future-fix только в исходниках, 29/29 host; advertising 0x03 открыт | paused | 2026-12-15T22:12:54+03:00 | [active/NET-20261215-005.md](active/NET-20261215-005.md) |
 | RELEASE-20261215-006 | Все изменения опубликованы в main; побочные ветки удалены; 109 Flutter + Go/FFI пройдены | completed | 2026-12-15T22:26:01+03:00 | [completed/RELEASE-20261215-006.md](completed/RELEASE-20261215-006.md) |
+| BUILD-20261215-007 | Локальный release RPM +12 и публикация GitHub prerelease | in_progress | 2026-12-15T22:40:49+03:00 | [active/BUILD-20261215-007.md](active/BUILD-20261215-007.md) |

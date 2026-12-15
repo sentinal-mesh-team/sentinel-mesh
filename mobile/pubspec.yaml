@@ -19,7 +19,7 @@ flutter_native_splash:
     icon_background_color: "#101826"
 
 publish_to: 'none'
-version: 1.0.0+11
+version: 1.0.0+12
 
 environment:
   sdk: '>=3.11.0 <4.0.0'
@@ -46,7 +46,9 @@ dev_dependencies:
     sdk: flutter
 
   flutter_lints: 6.0.0
-  matcher: 0.12.20
+  matcher:
+    hosted: https://pub.dev
+    version: ^0.12.19
 # Icon/splash generators are optional build-time tools. Existing native assets
 # are committed; these tools must not raise the Aurora application's SDK floor.
 flutter:

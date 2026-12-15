@@ -424,7 +424,7 @@ packages:
     upstream_version_for_aurora: null
     version: "1.3.0"
   matcher:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: matcher
       sha256: dc0b7dc7651697ea4ff3e69ef44b0407ea32c487a39fff6a4004fa585e901861
