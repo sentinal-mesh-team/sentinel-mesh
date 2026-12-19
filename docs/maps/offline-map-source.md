@@ -29,7 +29,7 @@
 | Кандидат | Офлайн-хранение и распространение | Атрибуция и ограничения |
 |---|---|---|
 | **Данные OSM через Geofabrik → собственный рендер → ZIP с каталогом PNG XYZ** | Экстракты Geofabrik распространяются под [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/): допускается использование для любых целей, но [производные базы сохраняют ту же лицензию](https://www.geofabrik.de/en/data/download.html), а источник нужно указывать. Локальное хранение, обработка и распространение пакета разрешены при выполнении условий ODbL (раздел 6 документа). Растровую подложку рендерим самостоятельно — право на оформление остаётся за нами. | Атрибуция «© OpenStreetMap contributors» обязательна ([правила OSMF](https://osmfoundation.org/wiki/Licence/Attribution_Guidelines)); условия ODbL — сохранение лицензии производной базы ([4.4](https://opendatacommons.org/licenses/odbl/1-0/)), уведомления ([4.2–4.3](https://opendatacommons.org/licenses/odbl/1-0/)) и предоставление получателям машинно-читаемой производной базы или описания изменений ([4.6](https://opendatacommons.org/licenses/odbl/1-0/)). Страница [Северо-Западного федерального округа](https://download.geofabrik.de/russia/northwestern-fed-district.html) публикует датированные копии архивов (например `northwestern-fed-district-260101.osm.pbf`, данные до 2026-01-01 23:59 UTC) — основа воспроизводимости. |
-| **Protomaps Basemap (PMTiles)** | [Готовый векторный базemap](https://docs.protomaps.com/basemaps/downloads) распространяется как скачиваемый PMTiles под ODbL как Produced Work; регион извлекается командой `pmtiles extract`, ежедневные сборки снабжены хешами BLAKE3. Хранение и распространение пакета допустимы; авторы рекомендуют копировать файл в собственное хранилище, URL сборок могут меняться. | Атрибуция OSM обязательна. [Дополнительные условия зависят от слоёв](https://github.com/protomaps/basemaps/blob/main/LICENSE_DATA.md): landcover derived from ESA WorldCover — CC BY 4.0, стандартные POI-иконки — MIT, Natural Earth — public domain; тексты нужно включать в пакет при использовании соответствующих слоёв. Для текущего XYZ-рендерера PMTiles требует дополнительного рендера в PNG. |
+| **Protomaps Basemap (PMTiles)** | [Готовый векторный базemap](https://docs.protomaps.com/basemaps/downloads) распространяется как скачиваемый PMTiles под ODbL как Produced Work; регион извлекается командой `pmtiles extract`, ежедневные сборки снабжены хешами BLAKE3. Хранение и распространение пакета допустимы; авторы рекомендуют копировать файл в собственное хранилище, URL сборок могут меняться. | Атрибуция OSM обязательна. [Дополнительные условия зависят от слоёв](https://github.com/protomaps/basemaps/blob/main/LICENSE_DATA.md): landcover (ESA WorldCover) — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), который требует сохранить указание авторства, дать ссылку на лицензию и отметить внесённые изменения — одного текста лицензии в пакете недостаточно; стандартные POI-иконки — MIT (уведомление сохраняется в пакете), Natural Earth — public domain. Для текущего XYZ-рендерера PMTiles требует дополнительного рендера в PNG. |
 
 **Исключено:** скачивание готового города с `tile.openstreetmap.org`. Официальная
 [политика сервиса](https://operations.osmfoundation.org/policies/tiles/) (проверена
@@ -110,24 +110,152 @@
 2. Импортировать из `.gpkg` слои: `gis_osm_roads_free_1`, `gis_osm_water_a_free_1`,
    `gis_osm_buildings_a_free_1`, `gis_osm_places_free_1`, `gis_osm_landuse_a_free_1`.
    Проект — в CRS EPSG:3857.
-3. Оформление — фиксированная отправная таблица (сохраняется как `.qml`-стили и текстовая
-   таблица рядом с проектом; значения можно пересогласовать до сборки, но не «по вкусу»
-   во время неё):
+3. Оформление задаётся **законченным сценарием** `build_map_style.py` — он выполняется в
+   Python-консоли QGIS 3.44 (заменить `GPKG`, `PROJECT` и `STYLE_DIR` на локальные пути
+   из раздела 5.1) и сам создаёт проект, стили и подписи. Ключевые соглашения сценария:
 
-| Слой | Условие | Заливка/линия | Контур | Подписи |
-|---|---|---|---|---|
-| Фон проекта | — | `#F2EFE9` | — | — |
-| `landuse` (лес, `fclass` = forest/wood) | z ≥ 12 | `#ADD19E`, без контура | — | — |
-| `water` | z ≥ 12 | `#AAD3DF` | `#9CBEC9`, 0,4 | — |
-| `roads`, `fclass` = motorway/trunk | z ≥ 12 | `#E892A2` / `#F9B29C` | — | — |
-| `roads`, `fclass` = primary/secondary | z ≥ 12 | `#FCD6A4` / `#F7FAB9` | — | — |
-| `roads`, остальные (tertiary…service) | z ≥ 13 | `#FFFFFF` | `#D8D4CE`, 0,3 | — |
-| Ширина дорог | z12–13 / z14 / z15–16 | 1,0 / 1,6 / 2,4 | — | — |
-| `buildings` | z ≥ 14 | `#D9D0C9` | `#C0B4A8`, 0,4 | — |
-| `places`, `fclass` = city/town/village | z ≥ 12 | — | — | Noto Sans Regular, 10/12/14 pt на z12/z14/z16, тёмно-серый `#4A4A46` |
+   - Единицы ширин линий — **миллиметры бумаги** (`width_unit: MM`); значения ниже — в мм.
+   - Условия «виден на масштабе z» реализуются диапазонами **знаменателя масштаба**
+     (`minimumScale`/`maximumScale` правил), а не отдельными проектами. Знаменатель для
+     центра Петрозаводска: `M(z) = 156543,03392 · cos(61,79°) / 2^z · 96 / 0,0254` →
+     `z12 = 70000`, `z13 = 35000`, `z14 = 17500`, `z15 = 8500`, `z16 = 4300`; диапазон
+     «на z12–13» — от 17500 до 70000 включительно, и так далее по скрипту.
+   - Порядок наложения слоёв задан явно (custom layer order; первый элемент списка —
+     нижний слой, последний — верхний): `landuse → water → buildings → roads → places`,
+     то есть подписи всегда поверх дорог.
+   - Подписи `places` — поле `name`, шрифт Noto Sans Regular с белым буфером 0,6 мм,
+     размеры: 10 pt на z12–13, 12 pt на z14–15, 14 pt на z16; дороги подписями не
+     сопровождаются в первом пакете.
 
-4. Собрать слои в картографическую тему (map theme) `petrozavodsk-center`, сохранить проект
-   `.qgz`, стили `.qml` и сведения о шрифтах рядом с рецептом в репозитории.
+   ```python
+   # build_map_style.py — выполняется в Python-консоли QGIS 3.44.
+   from qgis.core import (
+       QgsCoordinateReferenceSystem, QgsFillSymbol, QgsLineSymbol,
+       QgsPalLayerSettings, QgsProject, QgsRuleBasedLabeling,
+       QgsRuleBasedRenderer, QgsTextBufferSettings, QgsTextFormat,
+       QgsUnitTypes, QgsVectorLayer,
+   )
+   from qgis.PyQt.QtGui import QColor, QFont
+
+   GPKG = "/путь/к/northwestern-fed-district-YYMMDD-free.gpkg"
+   PROJECT = "/путь/к/petrozavodsk-center.qgz"
+   STYLE_DIR = "/путь/к/стилям"
+
+   SCALE_Z12, SCALE_Z13, SCALE_Z14, SCALE_Z15, SCALE_Z16 = 70000, 35000, 17500, 8500, 4300
+
+   project = QgsProject.instance()
+   project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+
+   def add_layer(name):
+       layer = QgsVectorLayer(f"{GPKG}|layername={name}", name, "ogr")
+       if not layer.isValid():
+           raise RuntimeError(f"слой {name} не открылся из {GPKG}")
+       project.addMapLayer(layer)
+       return layer
+
+   landuse = add_layer("gis_osm_landuse_a_free_1")
+   water = add_layer("gis_osm_water_a_free_1")
+   buildings = add_layer("gis_osm_buildings_a_free_1")
+   roads = add_layer("gis_osm_roads_free_1")
+   places = add_layer("gis_osm_places_free_1")
+
+   def line_rule(classes, color, width_mm, min_scale, max_scale):
+       symbol = QgsLineSymbol.createSimple({
+           "line_color": color, "line_width": str(width_mm),
+           "width_unit": "MM", "capstyle": "round", "joinstyle": "round",
+       })
+       names = ", ".join(f"'{value}'" for value in classes)
+       return QgsRuleBasedRenderer.Rule(
+           symbol, min_scale, max_scale, f'"fclass" IN ({names})')
+
+   def road_group(classes, color, width_1213, width_14, width_1516, first_scale):
+       # Диапазоны: [first_scale..SCALE_Z14] (первые масштабы группы), z14, z15–16.
+       root = QgsRuleBasedRenderer.Rule(None)
+       for min_scale, max_scale, width in [
+           (first_scale, SCALE_Z14, width_1213),
+           (SCALE_Z14, SCALE_Z15, width_14),
+           (SCALE_Z15, 0, width_1516),  # 0 = без ближней границы
+       ]:
+           root.addChildRule(line_rule(classes, color, width, min_scale, max_scale))
+       return root
+
+   roads_root = QgsRuleBasedRenderer.Rule(None)
+   roads_root.addChildRule(road_group(
+       ["motorway", "trunk", "motorway_link", "trunk_link"],
+       "#E892A2", 1.0, 1.6, 2.4, SCALE_Z12))
+   roads_root.addChildRule(road_group(
+       ["primary", "secondary", "primary_link", "secondary_link"],
+       "#FCD6A4", 0.8, 1.3, 2.0, SCALE_Z12))
+   roads_root.addChildRule(road_group(
+       ["tertiary", "tertiary_link", "unclassified", "residential",
+        "living_street", "service"],
+       "#FFFFFF", 0.5, 0.8, 1.2, SCALE_Z13))
+   roads.setRenderer(QgsRuleBasedRenderer(roads_root))
+
+   landuse_root = QgsRuleBasedRenderer.Rule(None)
+   landuse_root.addChildRule(QgsRuleBasedRenderer.Rule(
+       QgsFillSymbol.createSimple({"color": "#ADD19E", "outline_style": "no"}),
+       SCALE_Z12, 0, "\"fclass\" IN ('forest', 'wood')"))
+   landuse.setRenderer(QgsRuleBasedRenderer(landuse_root))
+
+   water.setRenderer(QgsRuleBasedRenderer(QgsRuleBasedRenderer.Rule(
+       QgsFillSymbol.createSimple({
+           "color": "#AAD3DF", "outline_color": "#9CBEC9",
+           "outline_width": "0.4", "outline_width_unit": "MM"}),
+       SCALE_Z12, 0)))
+
+   buildings.setRenderer(QgsRuleBasedRenderer(QgsRuleBasedRenderer.Rule(
+       QgsFillSymbol.createSimple({
+           "color": "#D9D0C9", "outline_color": "#C0B4A8",
+           "outline_width": "0.4", "outline_width_unit": "MM"}),
+       SCALE_Z14, 0)))
+
+   def label_rule(size_pt, min_scale, max_scale):
+       settings = QgsPalLayerSettings()
+       settings.fieldName = "name"
+       settings.placement = QgsPalLayerSettings.AroundPoint
+       settings.dist = 1.0  # миллиметры
+       text_format = QgsTextFormat()
+       text_format.setFont(QFont("Noto Sans"))
+       text_format.setSize(size_pt)
+       text_format.setSizeUnit(QgsUnitTypes.RenderPoints)
+       text_format.setColor(QColor("#4A4A46"))
+       buffer = QgsTextBufferSettings()
+       buffer.setEnabled(True)
+       buffer.setSize(0.6)
+       buffer.setSizeUnit(QgsUnitTypes.RenderMillimeters)
+       buffer.setColor(QColor("#FFFFFF"))
+       text_format.setBuffer(buffer)
+       settings.setFormat(text_format)
+       return QgsRuleBasedLabeling.Rule(settings, min_scale, max_scale)
+
+   labeling_root = QgsRuleBasedLabeling.Rule(None)
+   labeling_root.addChildRule(label_rule(10, SCALE_Z12, SCALE_Z14))  # z12–13
+   labeling_root.addChildRule(label_rule(12, SCALE_Z14, SCALE_Z15))  # z14–15
+   labeling_root.addChildRule(label_rule(14, SCALE_Z15, 0))          # z16
+   places.setLabeling(labeling_root)
+   places.setLabelsEnabled(True)
+
+   layer_tree = project.layerTreeRoot()
+   layer_tree.setHasCustomLayerOrder(True)
+   # Порядок отрисовки: первый элемент — нижний слой, последний — верхний.
+   layer_tree.setCustomLayerOrder([
+       landuse.id(), water.id(), buildings.id(), roads.id(), places.id()])
+
+   for layer, name in [(landuse, "landuse"), (water, "water"),
+                       (buildings, "buildings"), (roads, "roads"),
+                       (places, "places")]:
+       saved, message = layer.saveNamedStyle(f"{STYLE_DIR}/{name}.qml")
+       if not saved:
+           raise RuntimeError(f"стиль {name}: {message}")
+
+   if not project.write(PROJECT):
+       raise RuntimeError("проект не сохранён")
+   print("проект и стили сохранены")
+   ```
+
+4. Версии инструментов, шрифтов и путь к стилям фиксируются для manifest (см. раздел 6)
+   до экспорта.
 
 ### 5.3 Экспорт тайлов
 
@@ -137,7 +265,7 @@
 
 | Параметр | Значение |
 |---|---|
-| `EXTENT` | `34.32, 34.40, 61.775, 61.805` |
+| `EXTENT` | `34.32, 34.40, 61.775, 61.805 [EPSG:4326]` |
 | `ZOOM_MIN` / `ZOOM_MAX` | `12` / `16` |
 | `DPI` | `96` |
 | `TILE_FORMAT` | `0` (PNG) |
@@ -149,8 +277,11 @@
 | `OUTPUT_DIRECTORY` | `petrozavodsk-center/tiles` |
 
 **Порядок координат отличается от bbox раздела 4:** параметр `EXTENT` в QGIS задаётся как
-`xmin, xmax, ymin, ymax`, а не `west, south, east, north`. Значения выше уже переставлены —
-при ручном вводе не перепутать. Расширение области до границ тайлов алгоритм выполняет сам.
+`xmin, xmax, ymin, ymax`, а не `west, south, east, north` — значения выше уже переставлены.
+**Аннотация `[EPSG:4326]` обязательна:** параметры обрабатываются в CRS проекта
+(EPSG:3857), и без неё градусы были бы поняты как метры Web Mercator — область у нулевого
+меридиана вместо Петрозаводска. С аннотацией QGIS перепроектирует значения сам, и только
+после этого расширяет область до границ тайлов.
 
 ### 5.4 Проверки после экспорта
 
