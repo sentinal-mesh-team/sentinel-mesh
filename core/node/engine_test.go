@@ -182,19 +182,20 @@ func connectPair(
 	}
 }
 
-// waitNeighbours ждёт соседа у обоих узлов; при тайм-ауте выводит фазу,
-// соседей, счётчики отправок и последние ошибки. Тайм-аут не превышает
-// общий лимит waitFor.
+// waitNeighbours ждёт у обоих узлов ожидаемое число соседей; при тайм-ауте
+// выводит фазу, соседей, счётчики отправок и последние ошибки. Тайм-аут не
+// превышает общий лимит waitFor.
 func waitNeighbours(
 	t *testing.T,
 	phase string,
+	expected int,
 	a, b *Engine,
 	aLink, bLink *memoryTransport,
 ) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(a.Neighbors()) == 1 && len(b.Neighbors()) == 1 {
+		if len(a.Neighbors()) == expected && len(b.Neighbors()) == expected {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -223,7 +224,7 @@ func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 	// Начальное подключение: Connected обоих узлов попадает в FIFO-очереди
 	// до первого HELLO, как требует контракт транспорта.
 	connectPair(ctx, t, aLink, bLink, "a-b", "b-a")
-	waitNeighbours(t, "начальное подключение", a, b, aLink, bLink)
+	waitNeighbours(t, "начальное подключение", 1, a, b, aLink, bLink)
 	if got := a.Neighbors()[0]; got.NodeID != bProfile.ID || got.Name != bProfile.Name || got.Connection != "a-b" || got.LastSeen.IsZero() {
 		t.Fatalf("A neighbour: %+v", got)
 	}
@@ -244,7 +245,7 @@ func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 	}
 	// Дубликат Connected стоит в той же FIFO-очереди раньше Disconnected:
 	// после опустошения соседей лишний HELLO уже был бы виден в счётчике.
-	waitFor(t, func() bool { return len(a.Neighbors()) == 0 && len(b.Neighbors()) == 0 })
+	waitNeighbours(t, "разрыв", 0, a, b, aLink, bLink)
 	if aLink.sendCount() != 1 || bLink.sendCount() != 1 {
 		t.Fatalf(
 			"разрыв: лишний HELLO, соседи A=%+v B=%+v, отправки A=%d B=%d, LastError A=%v B=%v",
@@ -255,7 +256,13 @@ func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 	// до первого HELLO, иначе Received обгонит Connected, и Engine корректно
 	// отклонит пакет неизвестного линка.
 	connectPair(ctx, t, aLink, bLink, "a-b", "b-a")
-	waitNeighbours(t, "переподключение", a, b, aLink, bLink)
+	waitNeighbours(t, "переподключение", 1, a, b, aLink, bLink)
+	if a.LastError() != nil || b.LastError() != nil {
+		t.Fatalf(
+			"переподключение: неожиданная ошибка, соседи A=%+v B=%+v, LastError A=%v B=%v",
+			a.Neighbors(), b.Neighbors(), a.LastError(), b.LastError(),
+		)
+	}
 	if aLink.sendCount() != 2 || bLink.sendCount() != 2 {
 		t.Fatalf(
 			"переподключение: HELLO не обменялись, соседи A=%+v B=%+v, LastError A=%v B=%v",
