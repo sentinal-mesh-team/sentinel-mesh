@@ -166,39 +166,57 @@ func identifyPeer(
 	return peer
 }
 
-// recordingTransport records the frames the Engine hands to the transport so
-// a retry can be verified as a fresh packet with the same message identity.
+// recordingTransport records the frames the Engine hands to the transport
+// (with their connection) so relay traces and retries can be verified: a
+// fresh packet ID with the same message identity, hop budgets, headers.
 type recordingTransport struct {
 	*memoryTransport
 
 	mu     sync.Mutex
-	frames [][]byte
+	frames []recordedFrame
+}
+
+type recordedFrame struct {
+	connection transport.ConnectionID
+	data       []byte
 }
 
 func (r *recordingTransport) Send(
 	ctx context.Context, connection transport.ConnectionID, data []byte,
 ) error {
 	r.mu.Lock()
-	r.frames = append(r.frames, append([]byte(nil), data...))
+	r.frames = append(r.frames, recordedFrame{
+		connection: connection, data: append([]byte(nil), data...),
+	})
 	r.mu.Unlock()
 	return r.memoryTransport.Send(ctx, connection, data)
 }
 
-func (r *recordingTransport) dataPackets(t *testing.T) []protocol.Packet {
+func (r *recordingTransport) recordedPackets(
+	t *testing.T, kind protocol.Type,
+) []protocol.Packet {
 	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var packets []protocol.Packet
 	for _, frame := range r.frames {
-		packet, err := protocol.Decode(frame)
+		packet, err := protocol.Decode(frame.data)
 		if err != nil {
 			t.Fatalf("decode recorded frame: %v", err)
 		}
-		if packet.Type == protocol.DataType {
+		if packet.Type == kind {
 			packets = append(packets, packet)
 		}
 	}
 	return packets
+}
+
+func (r *recordingTransport) dataPackets(t *testing.T) []protocol.Packet {
+	return r.recordedPackets(t, protocol.DataType)
+}
+
+func (r *recordingTransport) ackPackets(t *testing.T) []protocol.Packet {
+	return r.recordedPackets(t, protocol.AckType)
 }
 
 func (r *recordingTransport) dataFrame(
@@ -208,12 +226,12 @@ func (r *recordingTransport) dataFrame(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := len(r.frames) - 1; i >= 0; i-- {
-		packet, err := protocol.Decode(r.frames[i])
+		packet, err := protocol.Decode(r.frames[i].data)
 		if err != nil {
 			t.Fatalf("decode recorded frame: %v", err)
 		}
 		if packet.Type == protocol.DataType && packet.Data.MessageID == messageID {
-			return append([]byte(nil), r.frames[i]...)
+			return append([]byte(nil), r.frames[i].data...)
 		}
 	}
 	t.Fatalf("no recorded DATA frame for %x", messageID)
