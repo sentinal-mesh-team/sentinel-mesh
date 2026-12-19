@@ -238,38 +238,53 @@ final class _CancellableFileImage extends ImageProvider<_CancellableFileImage> {
     debugLabel: key.file.path,
   );
 
-  // Чтение и отмена завершаются в произвольном порядке; проигравшая
-  // сторона всегда имеет слушателя, поэтому ни одна ошибка не остаётся
-  // без обработки, а комплетер разрешается ровно один раз.
+  // Чтение и отмена завершаются в произвольном порядке. Отмена
+  // фиксируется до запуска декодирования заглушки и детерминированно
+  // побеждает позднюю ошибку чтения; проигравший декодер освобождается.
   Future<ui.Codec> _loadAsync(
     _CancellableFileImage key,
     ImageDecoderCallback decode,
   ) {
     var settled = false;
+    var cancelled = false;
     final result = Completer<ui.Codec>();
 
-    void forward(Future<ui.Codec> source) {
-      unawaited(
-        source.then(
-          (codec) {
-            if (settled) return;
-            settled = true;
-            result.complete(codec);
-          },
-          onError: (Object error, StackTrace stackTrace) {
-            if (settled) return;
-            settled = true;
-            result.completeError(error, stackTrace);
-          },
-        ),
-      );
+    void settleCodec(ui.Codec codec) {
+      if (settled) {
+        codec.dispose();
+        return;
+      }
+      settled = true;
+      result.complete(codec);
+    }
+
+    Future<void> settleError(Object error, StackTrace stackTrace) async {
+      // Отмена фиксируется своей микрозадачей, которая при удалении
+      // тайла может быть запланирована раньше ошибки чтения: уступаем
+      // очередь микрозадач, чтобы решение принималось по факту отмены.
+      await Future<void>.delayed(Duration.zero);
+      // Ошибка уже разрешённого или отменённого запроса не идёт в
+      // комплетер: живой тайл получает ошибку штатным путём flutter_map,
+      // а отменённый не имеет слушателей и обязан осесть без ошибки.
+      if (settled || cancelled) return;
+      settled = true;
+      result.completeError(error, stackTrace);
     }
 
     // Живой тайл: штатная ошибка доходит до flutter_map и показывает
     // заглушку из tileBuilder.
-    forward(_readAndDecode(key, decode));
+    unawaited(
+      _readAndDecode(key, decode).then(settleCodec, onError: settleError),
+    );
     // Удалённый тайл: прозрачное изображение никогда не показывается.
-    forward(cancelLoading.then((_) => decodeTransparentImage(decode)));
+    unawaited(
+      cancelLoading.then((_) {
+        cancelled = true;
+        return _decodeTransparent(
+          decode,
+        ).then(settleCodec, onError: settleError);
+      }),
+    );
     return result.future;
   }
 
@@ -282,9 +297,9 @@ final class _CancellableFileImage extends ImageProvider<_CancellableFileImage> {
     );
     return decode(buffer);
   }
-}
 
-Future<ui.Codec> decodeTransparentImage(ImageDecoderCallback decode) =>
-    ui.ImmutableBuffer.fromUint8List(
-      TileProvider.transparentImage,
-    ).then((buffer) => decode(buffer));
+  Future<ui.Codec> _decodeTransparent(ImageDecoderCallback decode) =>
+      ui.ImmutableBuffer.fromUint8List(
+        TileProvider.transparentImage,
+      ).then((buffer) => decode(buffer));
+}

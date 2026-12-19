@@ -377,6 +377,146 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'отмена побеждает ошибку файла до окончания декодирования заглушки',
+    (tester) async {
+      final directory = Directory.systemTemp.createTempSync(
+        'local-tiles-p14-cancel-race-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final layer = await _extractTileLayer(tester, directory.path);
+      final codec = _ProbeCodec();
+      addTearDown(codec.dispose);
+      await tester.runAsync(() async {
+        final cancel = Completer<void>();
+        final gate = Completer<ui.Codec>();
+        final enteredDecode = Completer<void>();
+        final provider = layer.tileProvider.getImageWithCancelLoadingSupport(
+          const TileCoordinates(0, 0, 1),
+          layer,
+          cancel.future,
+        );
+        final key = await provider.obtainKey(ImageConfiguration.empty);
+        // Проверка защищённого контракта загрузки провайдера напрямую;
+        // прямой вызов loadImage — часть регрессионного сценария.
+        // ignore: invalid_use_of_protected_member
+        final stream = provider.loadImage(key, (buffer, {getTargetSize}) {
+          buffer.dispose();
+          enteredDecode.complete();
+          return gate.future;
+        });
+        final listener = ImageStreamListener(
+          (info, sync) {},
+          onError: (Object error, StackTrace? stack) {},
+        );
+        stream.addListener(listener);
+        cancel.complete();
+        stream.removeListener(listener);
+        await enteredDecode.future;
+        // Окно, в котором поздняя ошибка чтения может прийти раньше
+        // завершения декодирования заглушки.
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        gate.complete(codec);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('проигравший декодер освобождается после отмены готового тайла', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync(
+      'local-tiles-p14-codec-',
+    );
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File('${directory.path}/1/0/0.png');
+    file.parent.createSync(recursive: true);
+    file.writeAsBytesSync(TileProvider.transparentImage);
+    final layer = await _extractTileLayer(tester, directory.path);
+    final codecs = <_ProbeCodec>[];
+    addTearDown(() {
+      for (final codec in codecs) {
+        codec.dispose();
+      }
+    });
+    await tester.runAsync(() async {
+      final cancel = Completer<void>();
+      final provider = layer.tileProvider.getImageWithCancelLoadingSupport(
+        const TileCoordinates(0, 0, 1),
+        layer,
+        cancel.future,
+      );
+      final key = await provider.obtainKey(ImageConfiguration.empty);
+      // Проверка защищённого контракта загрузки провайдера напрямую;
+      // прямой вызов loadImage — часть регрессионного сценария.
+      // ignore: invalid_use_of_protected_member
+      provider.loadImage(key, (buffer, {getTargetSize}) async {
+        buffer.dispose();
+        final codec = _ProbeCodec();
+        codecs.add(codec);
+        return codec;
+      });
+      while (codecs.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      cancel.complete();
+      while (codecs.length < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    });
+    expect(
+      codecs.last.disposed,
+      isTrue,
+      reason: 'Второй Codec не передан потребителю и должен быть освобождён',
+    );
+  });
+}
+
+class _ProbeCodec implements ui.Codec {
+  bool disposed = false;
+
+  @override
+  int get frameCount => 1;
+
+  @override
+  int get repetitionCount => 0;
+
+  @override
+  Future<ui.FrameInfo> getNextFrame() =>
+      throw StateError('Кадры в этой проверке не запрашиваются');
+
+  @override
+  void dispose() {
+    disposed = true;
+  }
+}
+
+Future<TileLayer> _extractTileLayer(WidgetTester tester, String path) async {
+  late TileLayer layer;
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) {
+          final map =
+              FlutterMapRenderer(localTileDirectory: path).build(
+                    context,
+                    const MapScene(ownPoint: null, participants: []),
+                  )
+                  as ClipRRect;
+          layer = (map.child as FlutterMap).children
+              .whereType<TileLayer>()
+              .single;
+          return const SizedBox.shrink();
+        },
+      ),
+    ),
+  );
+  return layer;
 }
 
 class _MapHarness extends StatelessWidget {
