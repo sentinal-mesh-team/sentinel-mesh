@@ -20,6 +20,9 @@
 - **Не проверено:** фактическая загрузка исходников и сборка пакета (установка
   GIS-инструментов и скачивание больших наборов в этот этап не входят), реальный размер и
   качество подложки, работа пакета на Aurora и устройстве. Оценка размера — расчётная.
+- **Не проверено:** сценарий `build_map_style.py` не выполнялся в QGIS. Все вызовы сверены
+  с официальной документацией API 3.44 (PyQGIS и C++), но запуск сценария и визуальная
+  проверка порядка слоёв и видимости правил на масштабах 12–16 не проводились.
 
 ## 2. Сравнение источников
 
@@ -29,7 +32,7 @@
 | Кандидат | Офлайн-хранение и распространение | Атрибуция и ограничения |
 |---|---|---|
 | **Данные OSM через Geofabrik → собственный рендер → ZIP с каталогом PNG XYZ** | Экстракты Geofabrik распространяются под [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/): допускается использование для любых целей, но [производные базы сохраняют ту же лицензию](https://www.geofabrik.de/en/data/download.html), а источник нужно указывать. Локальное хранение, обработка и распространение пакета разрешены при выполнении условий ODbL (раздел 6 документа). Растровую подложку рендерим самостоятельно — право на оформление остаётся за нами. | Атрибуция «© OpenStreetMap contributors» обязательна ([правила OSMF](https://osmfoundation.org/wiki/Licence/Attribution_Guidelines)); условия ODbL — сохранение лицензии производной базы ([4.4](https://opendatacommons.org/licenses/odbl/1-0/)), уведомления ([4.2–4.3](https://opendatacommons.org/licenses/odbl/1-0/)) и предоставление получателям машинно-читаемой производной базы или описания изменений ([4.6](https://opendatacommons.org/licenses/odbl/1-0/)). Страница [Северо-Западного федерального округа](https://download.geofabrik.de/russia/northwestern-fed-district.html) публикует датированные копии архивов (например `northwestern-fed-district-260101.osm.pbf`, данные до 2026-01-01 23:59 UTC) — основа воспроизводимости. |
-| **Protomaps Basemap (PMTiles)** | [Готовый векторный базemap](https://docs.protomaps.com/basemaps/downloads) распространяется как скачиваемый PMTiles под ODbL как Produced Work; регион извлекается командой `pmtiles extract`, ежедневные сборки снабжены хешами BLAKE3. Хранение и распространение пакета допустимы; авторы рекомендуют копировать файл в собственное хранилище, URL сборок могут меняться. | Атрибуция OSM обязательна. [Дополнительные условия зависят от слоёв](https://github.com/protomaps/basemaps/blob/main/LICENSE_DATA.md): landcover (ESA WorldCover) — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), который требует сохранить указание авторства, дать ссылку на лицензию и отметить внесённые изменения — одного текста лицензии в пакете недостаточно; стандартные POI-иконки — MIT (уведомление сохраняется в пакете), Natural Earth — public domain. Для текущего XYZ-рендерера PMTiles требует дополнительного рендера в PNG. |
+| **Protomaps Basemap (PMTiles)** | [Готовая векторная базовая карта (basemap)](https://docs.protomaps.com/basemaps/downloads) распространяется как скачиваемый PMTiles под ODbL как Produced Work; регион извлекается командой `pmtiles extract`, ежедневные сборки снабжены хешами BLAKE3. Хранение и распространение пакета допустимы; авторы рекомендуют копировать файл в собственное хранилище, URL сборок могут меняться. | Атрибуция OSM обязательна. [Дополнительные условия зависят от слоёв](https://github.com/protomaps/basemaps/blob/main/LICENSE_DATA.md): landcover (ESA WorldCover) — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), который требует сохранить указание авторства, дать ссылку на лицензию и отметить внесённые изменения — одного текста лицензии в пакете недостаточно; стандартные POI-иконки — MIT (уведомление сохраняется в пакете), Natural Earth — public domain. Для текущего XYZ-рендерера PMTiles требует дополнительного рендера в PNG. |
 
 **Исключено:** скачивание готового города с `tile.openstreetmap.org`. Официальная
 [политика сервиса](https://operations.osmfoundation.org/policies/tiles/) (проверена
@@ -95,10 +98,13 @@
    открыть «raw directory index» и взять **датированную** копию, а не `-latest`:
    `northwestern-fed-district-YYMMDD.osm.pbf` (исходная база для лицензии) и
    `northwestern-fed-district-YYMMDD-free.gpkg.zip` той же даты (готовые слои для QGIS).
-2. Зафиксировать в manifest: точный URL каждого файла, дату данных (поля «contains all OSM
-   data up to …» со страницы региона), локально вычисленный SHA-256 обоих файлов. На сервере
-   Geofabrik публикуются `.md5` — использовать их как дополнительную проверку целостности,
-   но в manifest записывать именно SHA-256, вычисленный после загрузки.
+2. Зафиксировать в manifest: точный URL каждого файла; дату данных — по колонке «date»
+   записи выбранного `.osm.pbf` в raw directory index. Это метаданные конкретного снимка:
+   имя файла `YYMMDD` — только метка, а строка «contains all OSM data up to …» на странице
+   региона относится к текущему `-latest` и для датированной копии не используется.
+   Локально вычислить SHA-256 обоих файлов. На сервере Geofabrik публикуются `.md5` —
+   использовать их как дополнительную проверку целостности, но в manifest записывать
+   именно SHA-256, вычисленный после загрузки.
 3. Не заменять датированный файл `-latest` без пересборки пакета и обновления manifest.
 
 ### 5.2 Проект QGIS и оформление
@@ -129,6 +135,8 @@
 
    ```python
    # build_map_style.py — выполняется в Python-консоли QGIS 3.44.
+   import os
+
    from qgis.core import (
        QgsCoordinateReferenceSystem, QgsFillSymbol, QgsLineSymbol,
        QgsPalLayerSettings, QgsProject, QgsRuleBasedLabeling,
@@ -141,9 +149,17 @@
    PROJECT = "/путь/к/petrozavodsk-center.qgz"
    STYLE_DIR = "/путь/к/стилям"
 
+   # Явно создаём выходные каталоги: сохранение стилей и проекта не должно
+   # падать из-за отсутствующего пути.
+   os.makedirs(STYLE_DIR, exist_ok=True)
+   os.makedirs(os.path.dirname(PROJECT), exist_ok=True)
+
    SCALE_Z12, SCALE_Z13, SCALE_Z14, SCALE_Z15, SCALE_Z16 = 70000, 35000, 17500, 8500, 4300
 
    project = QgsProject.instance()
+   # Консоль QGIS может быть привязана к проекту с чужими слоями: явно
+   # начинаем с пустого проекта.
+   project.clear()
    project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
 
    def add_layer(name):
@@ -176,24 +192,24 @@
            (SCALE_Z14, SCALE_Z15, width_14),
            (SCALE_Z15, 0, width_1516),  # 0 = без ближней границы
        ]:
-           root.addChildRule(line_rule(classes, color, width, min_scale, max_scale))
+           root.appendChild(line_rule(classes, color, width, min_scale, max_scale))
        return root
 
    roads_root = QgsRuleBasedRenderer.Rule(None)
-   roads_root.addChildRule(road_group(
+   roads_root.appendChild(road_group(
        ["motorway", "trunk", "motorway_link", "trunk_link"],
        "#E892A2", 1.0, 1.6, 2.4, SCALE_Z12))
-   roads_root.addChildRule(road_group(
+   roads_root.appendChild(road_group(
        ["primary", "secondary", "primary_link", "secondary_link"],
        "#FCD6A4", 0.8, 1.3, 2.0, SCALE_Z12))
-   roads_root.addChildRule(road_group(
+   roads_root.appendChild(road_group(
        ["tertiary", "tertiary_link", "unclassified", "residential",
         "living_street", "service"],
        "#FFFFFF", 0.5, 0.8, 1.2, SCALE_Z13))
    roads.setRenderer(QgsRuleBasedRenderer(roads_root))
 
    landuse_root = QgsRuleBasedRenderer.Rule(None)
-   landuse_root.addChildRule(QgsRuleBasedRenderer.Rule(
+   landuse_root.appendChild(QgsRuleBasedRenderer.Rule(
        QgsFillSymbol.createSimple({"color": "#ADD19E", "outline_style": "no"}),
        SCALE_Z12, 0, "\"fclass\" IN ('forest', 'wood')"))
    landuse.setRenderer(QgsRuleBasedRenderer(landuse_root))
@@ -230,10 +246,10 @@
        return QgsRuleBasedLabeling.Rule(settings, min_scale, max_scale)
 
    labeling_root = QgsRuleBasedLabeling.Rule(None)
-   labeling_root.addChildRule(label_rule(10, SCALE_Z12, SCALE_Z14))  # z12–13
-   labeling_root.addChildRule(label_rule(12, SCALE_Z14, SCALE_Z15))  # z14–15
-   labeling_root.addChildRule(label_rule(14, SCALE_Z15, 0))          # z16
-   places.setLabeling(labeling_root)
+   labeling_root.appendChild(label_rule(10, SCALE_Z12, SCALE_Z14))  # z12–13
+   labeling_root.appendChild(label_rule(12, SCALE_Z14, SCALE_Z15))  # z14–15
+   labeling_root.appendChild(label_rule(14, SCALE_Z15, 0))          # z16
+   places.setLabeling(QgsRuleBasedLabeling(labeling_root))
    places.setLabelsEnabled(True)
 
    layer_tree = project.layerTreeRoot()
@@ -245,7 +261,8 @@
    for layer, name in [(landuse, "landuse"), (water, "water"),
                        (buildings, "buildings"), (roads, "roads"),
                        (places, "places")]:
-       saved, message = layer.saveNamedStyle(f"{STYLE_DIR}/{name}.qml")
+       # saveNamedStyle в PyQGIS возвращает кортеж (сообщения, флаг успеха).
+       message, saved = layer.saveNamedStyle(f"{STYLE_DIR}/{name}.qml")
        if not saved:
            raise RuntimeError(f"стиль {name}: {message}")
 
@@ -254,7 +271,10 @@
    print("проект и стили сохранены")
    ```
 
-4. Версии инструментов, шрифтов и путь к стилям фиксируются для manifest (см. раздел 6)
+4. После выполнения сценария проверить в QGIS порядок слоёв (custom layer order) и
+   фактическую видимость правил на каждом масштабе 12–16: правило включается и выключается
+   на границах диапазонов из сценария; результат проверки фиксируется вместе с manifest.
+5. Версии инструментов, шрифтов и путь к стилям фиксируются для manifest (см. раздел 6)
    до экспорта.
 
 ### 5.3 Экспорт тайлов
@@ -281,7 +301,8 @@
 **Аннотация `[EPSG:4326]` обязательна:** параметры обрабатываются в CRS проекта
 (EPSG:3857), и без неё градусы были бы поняты как метры Web Mercator — область у нулевого
 меридиана вместо Петрозаводска. С аннотацией QGIS перепроектирует значения сам, и только
-после этого расширяет область до границ тайлов.
+после этого расширяет область до границ тайлов. Каталоги пакета создаются явно до запуска
+алгоритма: `mkdir -p petrozavodsk-center/tiles`.
 
 ### 5.4 Проверки после экспорта
 
@@ -329,7 +350,7 @@ petrozavodsk-center/
     "region": "northwestern-fed-district",
     "url_osm_pbf": "<URL датированного .osm.pbf>",
     "url_gpkg": "<URL датированного .gpkg.zip>",
-    "osm_data_date": "<YYYY-MM-DDTHH:MM:SSZ из страницы региона>",
+    "osm_data_date": "<метка времени выбранного .osm.pbf из raw directory index>",
     "sha256_osm_pbf": "<…>",
     "sha256_gpkg": "<…>"
   },
@@ -373,7 +394,7 @@ petrozavodsk-center/
 
 - **Подходит:** каталог `tiles/z/x/y.png` читается рендерером при передаче пути через
   `AppDependencies.production(localTileDirectory: ...)`; XYZ без инверсии Y и PNG 256×256 —
-  ровно тот формат, который рендерер ожидает. Предложенный пакет compatible с текущим
+  ровно тот формат, который рендерер ожидает. Предложенный пакет совместим с текущим
   XYZ-рендерером.
 - **Не подходит «из коробки»:** ZIP-архив, `manifest.json`, PMTiles и MBTiles рендерер
   самостоятельно не открывает; нужен этап подключения.
