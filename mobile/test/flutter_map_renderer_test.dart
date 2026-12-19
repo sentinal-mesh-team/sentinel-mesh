@@ -43,12 +43,12 @@ void main() {
   );
 
   Future<ui.Image> decodeTileViaProvider(TileLayer layer, int x, int y) async {
-    final image = layer.tileProvider.getImage(
+    final image = layer.tileProvider.getImageWithCancelLoadingSupport(
       TileCoordinates(x, y, tileZoom),
       layer,
+      // Тестовая загрузка без отмены: комплетер не завершается.
+      Completer<void>().future,
     );
-    expect(image, isA<FileImage>());
-    expect((image as FileImage).file.path, endsWith('/$tileZoom/$x/$y.png'));
     final completer = Completer<ui.Image>();
     late final ImageStreamListener listener;
     listener = ImageStreamListener(
@@ -112,7 +112,7 @@ void main() {
     expect(find.text('Локальная подложка'), findsOneWidget);
     final tileLayer = tester.widget<TileLayer>(find.byType(TileLayer));
     expect(tileLayer.urlTemplate, '${directory.path}/{z}/{x}/{y}.png');
-    expect(tileLayer.tileProvider, isA<FileTileProvider>());
+    expect(tileLayer.tileProvider.supportsCancelLoading, isTrue);
 
     // Доступные тайлы и отсутствующий край видны одновременно.
     expect(visibleRawTileImages(), findsWidgets);
@@ -320,6 +320,63 @@ void main() {
     expect(taps.single.$2, closeTo(petrozavodskLongitude - 0.0182, 0.05));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'удаление карты во время загрузки не выводит ошибки тайлов глобально',
+    (tester) async {
+      final directory = Directory.systemTemp.createTempSync(
+        'local-tiles-p14-dispose-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          _MapHarness(
+            FlutterMapRenderer(localTileDirectory: directory.path),
+            MapScene(ownPoint: ownFix(), participants: const []),
+          ),
+        );
+        // Слой удаляется немедленно: запросы отсутствующих тайлов ещё в полёте.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      });
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'пересоздание карты при смене позиции не выводит ошибки тайлов глобально',
+    (tester) async {
+      final directory = Directory.systemTemp.createTempSync(
+        'local-tiles-p14-rebuild-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final renderer = FlutterMapRenderer(localTileDirectory: directory.path);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          _MapHarness(
+            renderer,
+            MapScene(ownPoint: null, participants: const []),
+          ),
+        );
+        // Смена ключа FlutterMap пересоздаёт слой, пока запросы z2 в полёте.
+        await tester.pumpWidget(
+          _MapHarness(
+            renderer,
+            MapScene(ownPoint: ownFix(), participants: const []),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        await tester.pump();
+      });
+      await tester.pumpAndSettle();
+      expect(find.byType(TileLayer), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _MapHarness extends StatelessWidget {

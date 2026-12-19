@@ -109,7 +109,7 @@ void main() {
     expect(find.byType(TileLayer), findsOneWidget);
     final tileLayer = tester.widget<TileLayer>(find.byType(TileLayer));
     expect(tileLayer.urlTemplate, '${directory.path}/{z}/{x}/{y}.png');
-    expect(tileLayer.tileProvider, isA<FileTileProvider>());
+    expect(tileLayer.tileProvider.supportsCancelLoading, isTrue);
     expect(find.text('Локальная подложка'), findsOneWidget);
     // Фикстуры покрывают z14 вокруг Петрозаводска; на z2 их нет, поэтому
     // подложка честно помечена недоступной. Реальное чтение и декодирование

@@ -1,5 +1,8 @@
-import 'dart:convert';
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -20,9 +23,7 @@ final class FlutterMapRenderer implements MapRenderer {
   /// errorImage: без него ошибочный тайл не помечается готовым к
   /// отображению. Содержимое подменяет заглушка из tileBuilder.
   static final ImageProvider _errorTileImage = MemoryImage(
-    base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
-    ),
+    TileProvider.transparentImage,
   );
 
   @override
@@ -56,7 +57,7 @@ final class FlutterMapRenderer implements MapRenderer {
             TileLayer(
               key: ValueKey('local-tiles:$directory'),
               urlTemplate: '$directory/{z}/{x}/{y}.png',
-              tileProvider: FileTileProvider(),
+              tileProvider: _CancellableFileTileProvider(),
               errorImage: _errorTileImage,
               tileBuilder: (context, tile, tileImage) =>
                   tileImage.loadError ? _unavailableTile(context) : tile,
@@ -196,3 +197,94 @@ class _MapBadge extends StatelessWidget {
     ),
   );
 }
+
+/// Файловый провайдер с поддержкой отмены flutter_map: при удалении тайла
+/// или пересоздании слоя незавершённые запросы завершаются прозрачным
+/// изображением и не выводят ошибки в глобальный обработчик Flutter.
+/// Ошибки живых тайлов идут штатным путём flutter_map и показываются
+/// заглушкой из tileBuilder.
+final class _CancellableFileTileProvider extends TileProvider {
+  @override
+  bool get supportsCancelLoading => true;
+
+  @override
+  ImageProvider getImageWithCancelLoadingSupport(
+    TileCoordinates coordinates,
+    TileLayer options,
+    Future<void> cancelLoading,
+  ) => _CancellableFileImage(
+    file: File(getTileUrl(coordinates, options)),
+    cancelLoading: cancelLoading,
+  );
+}
+
+final class _CancellableFileImage extends ImageProvider<_CancellableFileImage> {
+  _CancellableFileImage({required this.file, required this.cancelLoading});
+
+  final File file;
+  final Future<void> cancelLoading;
+
+  @override
+  Future<_CancellableFileImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<_CancellableFileImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) => MultiFrameImageStreamCompleter(
+    codec: _loadAsync(key, decode),
+    scale: 1,
+    debugLabel: key.file.path,
+  );
+
+  // Чтение и отмена завершаются в произвольном порядке; проигравшая
+  // сторона всегда имеет слушателя, поэтому ни одна ошибка не остаётся
+  // без обработки, а комплетер разрешается ровно один раз.
+  Future<ui.Codec> _loadAsync(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) {
+    var settled = false;
+    final result = Completer<ui.Codec>();
+
+    void forward(Future<ui.Codec> source) {
+      unawaited(
+        source.then(
+          (codec) {
+            if (settled) return;
+            settled = true;
+            result.complete(codec);
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (settled) return;
+            settled = true;
+            result.completeError(error, stackTrace);
+          },
+        ),
+      );
+    }
+
+    // Живой тайл: штатная ошибка доходит до flutter_map и показывает
+    // заглушку из tileBuilder.
+    forward(_readAndDecode(key, decode));
+    // Удалённый тайл: прозрачное изображение никогда не показывается.
+    forward(cancelLoading.then((_) => decodeTransparentImage(decode)));
+    return result.future;
+  }
+
+  Future<ui.Codec> _readAndDecode(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) async {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(
+      await key.file.readAsBytes(),
+    );
+    return decode(buffer);
+  }
+}
+
+Future<ui.Codec> decodeTransparentImage(ImageDecoderCallback decode) =>
+    ui.ImmutableBuffer.fromUint8List(
+      TileProvider.transparentImage,
+    ).then((buffer) => decode(buffer));
