@@ -40,7 +40,7 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
     final offline = ref.watch(offlineMapsProvider).asData?.value;
     return AdaptiveMapPage(
       title: 'Офлайн-карты',
-      subtitle: 'Источник офлайн-карт пока не подключён',
+      subtitle: 'Загрузка областей офлайн-карт пока не подключена',
       map: ref
           .watch(mapRendererProvider)
           .build(
@@ -107,7 +107,7 @@ class _OfflineMapsScreenState extends ConsumerState<OfflineMapsScreen> {
             child: Text(
               offline.available
                   ? 'Сохранённых областей пока нет.'
-                  : 'Сохранённых областей нет. Источник карт не подключён.',
+                  : 'Сохранённых областей нет. Загрузка областей не подключена.',
             ),
           )
         else
