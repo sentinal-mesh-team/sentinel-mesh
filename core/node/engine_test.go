@@ -22,6 +22,7 @@ type memoryTransport struct {
 	routes   map[transport.ConnectionID]memoryRoute
 	started  bool
 	sends    int
+	gated    int
 	sendErr  error
 	stopErr  error
 	sendGate <-chan struct{}
@@ -63,6 +64,9 @@ func (m *memoryTransport) Stop() error {
 func (m *memoryTransport) Send(ctx context.Context, connection transport.ConnectionID, data []byte) error {
 	m.mu.Lock()
 	gate := m.sendGate
+	if gate != nil {
+		m.gated++ // The blocked ACK attempt stays observable for tests.
+	}
 	m.mu.Unlock()
 	if gate != nil {
 		select {
@@ -117,6 +121,12 @@ func (m *memoryTransport) sendCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.sends
+}
+
+func (m *memoryTransport) gatedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gated
 }
 
 func testNode(t *testing.T, name string) (*Engine, *memoryTransport, repository.LocalProfile) {

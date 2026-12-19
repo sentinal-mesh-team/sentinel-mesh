@@ -25,6 +25,8 @@ var (
 	ErrInvalidProfile  = errors.New("invalid local profile")
 	ErrUnknownLink     = errors.New("unknown transport connection")
 	ErrTransportClosed = errors.New("transport event stream closed")
+	ErrNotRunning      = errors.New("network node is not running")
+	ErrNoNeighborLink  = errors.New("no identified neighbour link")
 )
 
 // ProfileSource is fulfilled by repository.Database. The stable NodeID is

@@ -166,6 +166,69 @@ func identifyPeer(
 	return peer
 }
 
+// recordingTransport records the frames the Engine hands to the transport so
+// a retry can be verified as a fresh packet with the same message identity.
+type recordingTransport struct {
+	*memoryTransport
+
+	mu     sync.Mutex
+	frames [][]byte
+}
+
+func (r *recordingTransport) Send(
+	ctx context.Context, connection transport.ConnectionID, data []byte,
+) error {
+	r.mu.Lock()
+	r.frames = append(r.frames, append([]byte(nil), data...))
+	r.mu.Unlock()
+	return r.memoryTransport.Send(ctx, connection, data)
+}
+
+func (r *recordingTransport) dataPackets(t *testing.T) []protocol.Packet {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var packets []protocol.Packet
+	for _, frame := range r.frames {
+		packet, err := protocol.Decode(frame)
+		if err != nil {
+			t.Fatalf("decode recorded frame: %v", err)
+		}
+		if packet.Type == protocol.DataType {
+			packets = append(packets, packet)
+		}
+	}
+	return packets
+}
+
+func (r *recordingTransport) dataFrame(
+	t *testing.T, messageID protocol.MessageID,
+) []byte {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.frames) - 1; i >= 0; i-- {
+		packet, err := protocol.Decode(r.frames[i])
+		if err != nil {
+			t.Fatalf("decode recorded frame: %v", err)
+		}
+		if packet.Type == protocol.DataType && packet.Data.MessageID == messageID {
+			return append([]byte(nil), r.frames[i]...)
+		}
+	}
+	t.Fatalf("no recorded DATA frame for %x", messageID)
+	return nil
+}
+
+func holdSends(t *testing.T, link *memoryTransport) chan struct{} {
+	t.Helper()
+	gate := make(chan struct{})
+	link.mu.Lock()
+	link.sendGate = gate
+	link.mu.Unlock()
+	return gate
+}
+
 func TestIncomingDataStoredBeforeAckAndDuplicateReAcked(t *testing.T) {
 	store := &fakeStore{}
 	engine, link, localID := startedEngine(t, "Получатель", store)
@@ -280,8 +343,9 @@ func TestForeignAckDoesNotConfirm(t *testing.T) {
 }
 
 func TestChatLoopWithRealRepositories(t *testing.T) {
-	// Both sides use real SQLite repositories and replay exactly what the
-	// bridge does: store outgoing → DATA → peer stores → ACK → delivered.
+	// Both sides use real SQLite repositories; the outgoing path goes
+	// through Engine.SendChat exactly as the C bridge calls it:
+	// store outgoing → DATA → peer stores → ACK → delivered.
 	aDB, err := repository.Open(filepath.Join(t.TempDir(), "a.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +367,8 @@ func TestChatLoopWithRealRepositories(t *testing.T) {
 	if _, err := bDB.UpdateLocalName(context.Background(), "Получатель"); err != nil {
 		t.Fatal(err)
 	}
-	aLink, bLink := newMemoryTransport(), newMemoryTransport()
+	aLink := &recordingTransport{memoryTransport: newMemoryTransport()}
+	bLink := newMemoryTransport()
 	aEngine, err := New(aDB, aDB, aLink)
 	if err != nil {
 		t.Fatal(err)
@@ -321,7 +386,7 @@ func TestChatLoopWithRealRepositories(t *testing.T) {
 		t.Fatal(err)
 	}
 	aLink.link("a-b", bLink, "b-a")
-	bLink.link("b-a", aLink, "a-b")
+	bLink.link("b-a", aLink.memoryTransport, "a-b")
 	if err := aLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "a-b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -337,49 +402,109 @@ func TestChatLoopWithRealRepositories(t *testing.T) {
 	if _, known := aEngine.LinkFor(aProfile.ID); known {
 		t.Fatal("LinkFor returned the local node")
 	}
-	messageID, err := repository.NewChatMessageID()
-	if err != nil {
-		t.Fatal(err)
+
+	storeOutgoing := func(text string) repository.ChatMessage {
+		t.Helper()
+		messageID, err := repository.NewChatMessageID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixMilli()
+		stored, err := aDB.StoreOutgoingChat(ctx, repository.ChatMessage{
+			OriginID: aProfile.ID, DestinationID: bProfile.ID, MessageID: messageID,
+			Text: text, CreatedAtUnixMS: now, StoredAtUnixMS: now,
+			LastAttemptAtUnixMS: now, Direction: repository.ChatOutgoing,
+			Status: repository.ChatStatusPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
 	}
-	now := time.Now().UnixMilli()
-	stored, err := aDB.StoreOutgoingChat(ctx, repository.ChatMessage{
-		OriginID: aProfile.ID, DestinationID: bProfile.ID, MessageID: messageID,
-		Text: "сообщение через реальную пару БД", CreatedAtUnixMS: now,
-		StoredAtUnixMS: now, LastAttemptAtUnixMS: now,
-		Direction: repository.ChatOutgoing, Status: repository.ChatStatusPending,
-	})
-	if err != nil {
-		t.Fatal(err)
+	bIncoming := func(messageID protocol.MessageID) int {
+		t.Helper()
+		page, _, err := bDB.PageChatMessages(ctx, aProfile.ID, 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, row := range page {
+			if protocol.MessageID(row.MessageID) == messageID {
+				count++
+			}
+		}
+		return count
 	}
-	packetID, err := protocol.NewPacketID()
-	if err != nil {
-		t.Fatal(err)
+
+	// The held barrier keeps B's ACK from reaching A: the peer commits the
+	// incoming row while the sender still waits for the confirmation.
+	ackGate := holdSends(t, bLink)
+	first := storeOutgoing("сообщение через реальную пару БД")
+	if err := aEngine.SendChat(ctx, first); err != nil {
+		t.Fatalf("SendChat: %v", err)
 	}
-	frame, err := protocol.Encode(protocol.Packet{
-		Version: protocol.Version, ID: packetID, Origin: aProfile.ID,
-		Destination: bProfile.ID, Type: protocol.DataType, HopLimit: 1,
-		Data: &protocol.Data{
-			MessageID: messageID, CreatedAtUnixMS: stored.CreatedAtUnixMS,
-			Text: stored.Text,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	waitFor(t, func() bool { return bIncoming(first.MessageID) == 1 })
+	if row, err := aDB.ChatMessageBySeq(first.Seq); err != nil ||
+		row.Status != repository.ChatStatusPending {
+		t.Fatalf("status before the ACK: %+v %v", row, err)
 	}
-	if err := aLink.Send(ctx, connection, frame); err != nil {
-		t.Fatal(err)
-	}
+	close(ackGate)
 	waitFor(t, func() bool {
-		page, _, err := bDB.PageChatMessages(ctx, aProfile.ID, 0, 10)
-		return err == nil && len(page) == 1 && page[0].Text == stored.Text
-	})
-	waitFor(t, func() bool {
-		reread, err := aDB.ChatMessageBySeq(stored.Seq)
+		reread, err := aDB.ChatMessageBySeq(first.Seq)
 		return err == nil && reread.Status == repository.ChatStatusDelivered
 	})
 
+	// A manual retry of an unconfirmed message uses the same method with a
+	// fresh packet ID and the same message identity, no peer row added.
+	retryGate := holdSends(t, bLink)
+	second := storeOutgoing("второе сообщение")
+	if err := aEngine.SendChat(ctx, second); err != nil {
+		t.Fatalf("SendChat: %v", err)
+	}
+	waitFor(t, func() bool { return bIncoming(second.MessageID) == 1 })
+	if err := aEngine.SendChat(ctx, second); err != nil {
+		t.Fatalf("retry SendChat: %v", err)
+	}
+	// B is blocked in the held ACK send, so the repeated DATA is queued but
+	// not yet processed: the peer still keeps exactly one row.
+	if count := bIncoming(second.MessageID); count != 1 {
+		t.Fatalf("queued retry produced %d rows", count)
+	}
+	data := aLink.dataPackets(t)
+	if len(data) != 3 {
+		t.Fatalf("recorded %d DATA packets", len(data))
+	}
+	if data[0].Data.MessageID != (protocol.MessageID)(first.MessageID) {
+		t.Fatalf("first packet identity: %+v", data[0].Data)
+	}
+	for _, packet := range data[1:] {
+		if packet.Data.MessageID != (protocol.MessageID)(second.MessageID) {
+			t.Fatalf("retry lost the message identity: %+v", packet.Data)
+		}
+		if packet.Data.Text != second.Text ||
+			packet.Data.CreatedAtUnixMS != second.CreatedAtUnixMS {
+			t.Fatalf("retry changed the payload: %+v", packet.Data)
+		}
+		if packet.Origin != aProfile.ID || packet.Destination != bProfile.ID ||
+			packet.Version != protocol.Version || packet.HopLimit != 1 {
+			t.Fatalf("wrong DATA header: %+v", packet)
+		}
+	}
+	if data[1].ID == data[2].ID || data[1].ID == data[0].ID || data[2].ID == data[0].ID {
+		t.Fatalf("a packet ID was reused: %v %v %v", data[0].ID, data[1].ID, data[2].ID)
+	}
+	close(retryGate)
+	waitFor(t, func() bool {
+		reread, err := aDB.ChatMessageBySeq(second.Seq)
+		return err == nil && reread.Status == repository.ChatStatusDelivered
+	})
+	if count := bIncoming(second.MessageID); count != 1 {
+		t.Fatalf("repeated DATA stored %d rows", count)
+	}
+
 	// A link drop and reconnect: the same DATA arriving again is answered
 	// with an ACK, does not duplicate the row and keeps the delivered state.
+	staleFrame := aLink.dataFrame(t, first.MessageID)
 	if err := aLink.emit(ctx, transport.Event{Type: transport.Disconnected, Connection: "a-b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -398,15 +523,72 @@ func TestChatLoopWithRealRepositories(t *testing.T) {
 	if !known {
 		t.Fatal("no link after reconnect")
 	}
-	if err := aLink.Send(ctx, newConnection, frame); err != nil {
+	lateGate := holdSends(t, bLink)
+	gatedBaseline := bLink.gatedCount()
+	if err := aLink.Send(ctx, newConnection, staleFrame); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
-		page, _, err := bDB.PageChatMessages(ctx, aProfile.ID, 0, 10)
-		return err == nil && len(page) == 1
-	})
-	reread, err := aDB.ChatMessageBySeq(stored.Seq)
+	// The gated ACK attempt proves B processed the duplicate and committed
+	// no second row; releasing it delivers the repeated ACK to A.
+	waitFor(t, func() bool { return bLink.gatedCount() == gatedBaseline+1 })
+	if count := bIncoming(first.MessageID); count != 1 {
+		t.Fatalf("late duplicate created %d rows", count)
+	}
+	close(lateGate)
+	reread, err := aDB.ChatMessageBySeq(first.Seq)
 	if err != nil || reread.Status != repository.ChatStatusDelivered {
 		t.Fatalf("late duplicate broke the delivered status: %+v %v", reread, err)
+	}
+}
+
+func TestSendChatRejectsStoppedEngineAndMissingNeighbour(t *testing.T) {
+	engine, _, profile := testNode(t, "Отправитель")
+	ctx := context.Background()
+	message := repository.ChatMessage{
+		OriginID: profile.ID, DestinationID: identity.NodeID{21},
+		MessageID: protocol.MessageID{1}, Text: "текст",
+		CreatedAtUnixMS: repository.NowUnixMS(),
+		Direction:       repository.ChatOutgoing, Status: repository.ChatStatusPending,
+	}
+	if err := engine.SendChat(ctx, message); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("send before Start: %v", err)
+	}
+	if err := engine.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.SendChat(ctx, message); !errors.Is(err, ErrNoNeighborLink) {
+		t.Fatalf("send without a neighbour: %v", err)
+	}
+	foreign := message
+	foreign.OriginID = identity.NodeID{99}
+	if err := engine.SendChat(ctx, foreign); err == nil || errors.Is(err, ErrNoNeighborLink) {
+		t.Fatalf("foreign origin accepted: %v", err)
+	}
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.SendChat(ctx, message); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("send after Stop: %v", err)
+	}
+}
+
+func TestSendChatReportsImmediateTransportFailure(t *testing.T) {
+	store := &fakeStore{}
+	engine, link, localID := startedEngine(t, "Отправитель", store)
+	peerID := identity.NodeID{22}
+	identifyPeer(t, link, peerID)
+	waitFor(t, func() bool { return len(engine.Neighbors()) == 1 })
+	message := repository.ChatMessage{
+		OriginID: localID, DestinationID: peerID,
+		MessageID: protocol.MessageID{2}, Text: "не уйдёт",
+		CreatedAtUnixMS: repository.NowUnixMS(),
+		Direction:       repository.ChatOutgoing, Status: repository.ChatStatusPending,
+	}
+	sendError := errors.New("radio rejected the packet")
+	link.mu.Lock()
+	link.sendErr = sendError
+	link.mu.Unlock()
+	if err := engine.SendChat(context.Background(), message); !errors.Is(err, sendError) {
+		t.Fatalf("immediate transport failure: %v", err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/identity"
+	"github.com/sentinal-mesh-team/sentinel-mesh/core/node"
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/protocol"
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/repository"
 )
@@ -96,37 +97,25 @@ func marshalChat(value any) (int, string) {
 	return chatOK, string(encoded)
 }
 
-// deliverChat enqueues one DATA packet for the message on the identified
-// link of the peer. A successful enqueue only means the platform queue took
-// the packet; the stored status stays pending until a validated ACK.
-func deliverChat(ctx context.Context, local identity.NodeID, message repository.ChatMessage) (string, bool) {
-	if network == nil || link == nil {
+// deliverChat routes one stored message through the Engine, which selects
+// the identified link, builds the DATA packet and hands it to the transport.
+// A successful enqueue only means the platform queue took the packet; the
+// stored status stays pending until a validated ACK.
+func deliverChat(ctx context.Context, message repository.ChatMessage) (string, bool) {
+	if network == nil {
 		return "сеть не запущена или сосед не найден", false
 	}
-	connection, known := network.LinkFor(message.DestinationID)
-	if !known {
+	err := network.SendChat(ctx, message)
+	switch {
+	case err == nil:
+		return "", true
+	case errors.Is(err, node.ErrNotRunning):
+		return "сеть не запущена или сосед не найден", false
+	case errors.Is(err, node.ErrNoNeighborLink):
 		return "сосед недоступен: прямое соединение не установлено", false
-	}
-	id, err := protocol.NewPacketID()
-	if err != nil {
-		return "не создан ID пакета", false
-	}
-	frame, err := protocol.Encode(protocol.Packet{
-		Version: protocol.Version, ID: id, Origin: local,
-		Destination: message.DestinationID, Type: protocol.DataType, HopLimit: 1,
-		Data: &protocol.Data{
-			MessageID:       protocol.MessageID(message.MessageID),
-			CreatedAtUnixMS: message.CreatedAtUnixMS,
-			Text:            message.Text,
-		},
-	})
-	if err != nil {
-		return "пакет не собран: " + err.Error(), false
-	}
-	if err := link.Send(ctx, connection, frame); err != nil {
+	default:
 		return "транспорт не принял пакет: " + err.Error(), false
 	}
-	return "", true
 }
 
 // chatSendGo stores one outgoing message before any transport work and
@@ -172,7 +161,7 @@ func chatSendGo(peer, text []byte) (int, string) {
 	}
 	// The message is stored before the transport work; a failed enqueue is
 	// an honest unconfirmed attempt, never a lost message.
-	if reason, enqueued := deliverChat(ctx, local.ID, stored); !enqueued {
+	if reason, enqueued := deliverChat(ctx, stored); !enqueued {
 		if err := database.MarkChatAttempt(ctx, stored.Seq, now,
 			repository.ChatStatusUnconfirmed, reason); err != nil &&
 			!errors.Is(err, sql.ErrNoRows) {
@@ -200,10 +189,6 @@ func chatRetryGo(peer, messageID []byte) (int, string) {
 		return chatUninitialized, ""
 	}
 	ctx := context.Background()
-	local, err := database.LocalProfile(ctx)
-	if err != nil {
-		return chatInternal, ""
-	}
 	var destination identity.NodeID
 	copy(destination[:], peer)
 	row, err := database.OutgoingChat(destination, protocol.MessageID(fromBytes(messageID)))
@@ -222,7 +207,7 @@ func chatRetryGo(peer, messageID []byte) (int, string) {
 		return marshalChat(chatMessagePtr(row))
 	}
 	now := repository.NowUnixMS()
-	reason, enqueued := deliverChat(ctx, local.ID, row)
+	reason, enqueued := deliverChat(ctx, row)
 	status := repository.ChatStatusPending
 	if !enqueued {
 		status = repository.ChatStatusUnconfirmed
