@@ -303,6 +303,47 @@ func TestHopLimitExhaustedAckStopsAtRelay(t *testing.T) {
 	stand.bHistoryEmpty(t)
 }
 
+// A routed final node accepts an addressed packet with whatever positive hop
+// budget remains on arrival, and answers with its own route budget; the
+// strict hop-1 rule stays a property of direct chat only.
+func TestRelayAcceptsRemainingHopBudgetAtFinalNode(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		aBudget, cBudget uint32
+		dataAtC, ackAtA  uint32
+	}{
+		{"initial budget of three", 3, 3, 2, 2},
+		{"mixed budgets", 2, 3, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stand := newRelayStand(t, tc.aBudget, tc.cBudget, nil)
+			first := stand.storeOutgoing(t, "запас переходов")
+			if err := stand.aEngine.SendChat(context.Background(), first); err != nil {
+				t.Fatalf("SendChat: %v", err)
+			}
+			waitFor(t, func() bool { return stand.cIncoming(t, first.MessageID) == 1 })
+			bData := stand.bLink.dataPackets(t)
+			if len(bData) != 1 || bData[0].HopLimit != tc.dataAtC {
+				t.Fatalf("B relayed DATA with hop limit %d, want %d",
+					bData[0].HopLimit, tc.dataAtC)
+			}
+			waitFor(t, func() bool {
+				reread, err := stand.aDB.ChatMessageBySeq(first.Seq)
+				return err == nil && reread.Status == repository.ChatStatusDelivered
+			})
+			bAcks := stand.bLink.ackPackets(t)
+			if len(bAcks) != 1 || bAcks[0].HopLimit != tc.ackAtA {
+				t.Fatalf("B relayed ACK with hop limit %d, want %d",
+					bAcks[0].HopLimit, tc.ackAtA)
+			}
+			if count := stand.cIncoming(t, first.MessageID); count != 1 {
+				t.Fatalf("C rows: %d", count)
+			}
+			stand.bHistoryEmpty(t)
+		})
+	}
+}
+
 func TestRoutingRejectsUnknownDestinationAndForeignOrigin(t *testing.T) {
 	stand := newRelayStand(t, routeHopLimit, routeHopLimit, nil)
 	ctx := context.Background()

@@ -268,7 +268,10 @@ func (e *Engine) received(ctx context.Context, connection transport.ConnectionID
 		return
 	}
 	if packet.Destination == localID {
-		if packet.HopLimit != 1 {
+		// Direct chat keeps its strict one-hop budget; a routed final node
+		// accepts the packet with whatever positive budget remains, because
+		// the initial budget is a property of the whole route.
+		if len(e.routes) == 0 && packet.HopLimit != 1 {
 			e.record(fmt.Errorf("%w: direct chat requires hop limit 1", protocol.ErrInvalidPacket))
 			return
 		}
