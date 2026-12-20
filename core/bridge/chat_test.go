@@ -291,3 +291,113 @@ func TestChatDeliveredNotOverwrittenByLateAttempt(t *testing.T) {
 		t.Fatalf("delivered overwritten: %+v", after)
 	}
 }
+
+// The Engine exists but is not running and no neighbour is identified: both
+// send and retry store the honest unconfirmed attempt through Engine.SendChat.
+func TestChatSendAndRetryWithIdleNetwork(t *testing.T) {
+	chatTestDB(t)
+	if code := NetworkInitialize(); code != netOK {
+		t.Fatalf("network initialize: code %d", code)
+	}
+	peer := chatPeer(15)
+	code, payload := chatSend(peer, "сеть ещё не запущена")
+	if code != chatOK {
+		t.Fatalf("send: code %d", code)
+	}
+	row := decodeMessage(t, payload)
+	if row.Status != repository.ChatStatusUnconfirmed || row.LastError == nil {
+		t.Fatalf("idle network send: %+v", row)
+	}
+	raw, err := hex.DecodeString(row.MessageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messageID protocol.MessageID
+	copy(messageID[:], raw)
+
+	code, payload = chatRetry(peer, messageID)
+	if code != chatOK {
+		t.Fatalf("retry: code %d", code)
+	}
+	retried := decodeMessage(t, payload)
+	if retried.Seq != row.Seq || retried.Status != repository.ChatStatusUnconfirmed {
+		t.Fatalf("retry created a new row or lost the reason: %+v", retried)
+	}
+	code, payload = chatMessages(peer, 0, 50)
+	if code != chatOK {
+		t.Fatalf("messages: code %d", code)
+	}
+	var page struct {
+		Messages []chatMessageRow `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(payload), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 1 {
+		t.Fatalf("retry duplicated the history: %+v", page.Messages)
+	}
+}
+
+// A running Engine without an identified neighbour reaches the
+// ErrNoNeighborLink branch: both attempts store the honest unconfirmed state
+// with the unreachable-neighbour reason, the retry keeps the row identity.
+func TestChatSendAndRetryWithRunningNetworkWithoutNeighbour(t *testing.T) {
+	chatTestDB(t)
+	if code := NetworkInitialize(); code != netOK {
+		t.Fatalf("network initialize: code %d", code)
+	}
+	if err := network.Start(context.Background()); err != nil {
+		t.Fatalf("network start: %v", err)
+	}
+	t.Cleanup(func() { _ = network.Stop() })
+
+	const unavailableReason = "сосед недоступен: прямое соединение не установлено"
+	peer := chatPeer(16)
+	code, payload := chatSend(peer, "сосед не найден")
+	if code != chatOK {
+		t.Fatalf("send: code %d", code)
+	}
+	row := decodeMessage(t, payload)
+	if row.Status != repository.ChatStatusUnconfirmed || row.LastError == nil ||
+		*row.LastError != unavailableReason {
+		t.Fatalf("send without a neighbour: %+v", row)
+	}
+	raw, err := hex.DecodeString(row.MessageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messageID protocol.MessageID
+	copy(messageID[:], raw)
+
+	code, payload = chatRetry(peer, messageID)
+	if code != chatOK {
+		t.Fatalf("retry: code %d", code)
+	}
+	retried := decodeMessage(t, payload)
+	if retried.Seq != row.Seq || retried.Status != repository.ChatStatusUnconfirmed ||
+		retried.LastError == nil || *retried.LastError != unavailableReason {
+		t.Fatalf("retry of an unreachable neighbour: %+v", retried)
+	}
+	if retried.MessageID != row.MessageID || retried.Text != row.Text ||
+		retried.CreatedAtUnixMS != row.CreatedAtUnixMS ||
+		retried.OriginNodeID != row.OriginNodeID ||
+		retried.DestinationNodeID != row.DestinationNodeID {
+		t.Fatalf("retry changed the message identity: %+v", retried)
+	}
+	if retried.LastAttemptAtUnixMS == nil || *retried.LastAttemptAtUnixMS < *row.LastAttemptAtUnixMS {
+		t.Fatalf("retry did not record a new attempt: %+v", retried)
+	}
+	code, payload = chatMessages(peer, 0, 50)
+	if code != chatOK {
+		t.Fatalf("messages: code %d", code)
+	}
+	var page struct {
+		Messages []chatMessageRow `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(payload), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 1 {
+		t.Fatalf("history rows after the retry: %+v", page.Messages)
+	}
+}

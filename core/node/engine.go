@@ -25,6 +25,8 @@ var (
 	ErrInvalidProfile  = errors.New("invalid local profile")
 	ErrUnknownLink     = errors.New("unknown transport connection")
 	ErrTransportClosed = errors.New("transport event stream closed")
+	ErrNotRunning      = errors.New("network node is not running")
+	ErrNoNeighborLink  = errors.New("no identified neighbour link")
 )
 
 // ProfileSource is fulfilled by repository.Database. The stable NodeID is
@@ -50,6 +52,7 @@ type Engine struct {
 	source    ProfileSource
 	store     MessageStore
 	transport transport.Transport
+	routes    map[identity.NodeID]Route
 
 	lifecycle sync.Mutex
 	mu        sync.RWMutex
@@ -65,6 +68,26 @@ func New(source ProfileSource, store MessageStore, link transport.Transport) (*E
 		return nil, errors.New("profile source, message store and transport are required")
 	}
 	return &Engine{source: source, store: store, transport: link}, nil
+}
+
+// NewWithRoutes enables static multi-hop forwarding: the Engine keeps a copy
+// of the caller-owned table and relays DATA/ACK toward routed destinations.
+// Dynamic route updates are out of scope; direct chat keeps working without
+// table entries through New's behaviour.
+func NewWithRoutes(
+	source ProfileSource, store MessageStore, link transport.Transport,
+	routes map[identity.NodeID]Route,
+) (*Engine, error) {
+	engine, err := New(source, store, link)
+	if err != nil {
+		return nil, err
+	}
+	copied, err := copyRoutes(routes)
+	if err != nil {
+		return nil, err
+	}
+	engine.routes = copied
+	return engine, nil
 }
 
 func (e *Engine) Start(ctx context.Context) error {
@@ -232,31 +255,90 @@ func (e *Engine) received(ctx context.Context, connection transport.ConnectionID
 		e.hello(connection, link, localID, packet)
 		return
 	}
-	// DATA and ACK are only meaningful from an identified neighbour; SQL
-	// work and transport sends happen without holding the Engine mutex.
+	// DATA and ACK are only meaningful from an identified neighbour; a
+	// foreign author is accepted only when a static route forwards that
+	// origin through this peer. SQL work and transport sends happen without
+	// holding the Engine mutex.
 	if !link.id.Valid() {
 		e.record(fmt.Errorf("%w: packet before HELLO", ErrUnknownLink))
 		return
 	}
-	if packet.Origin != link.id {
+	if packet.Origin != link.id && !routeAllowsPeer(e.routes, link.id, packet.Origin) {
 		e.record(fmt.Errorf("%w: origin %s is not the link peer", ErrUnknownLink, packet.Origin))
 		return
 	}
-	if packet.Destination != localID {
+	if packet.Destination == localID {
+		// Direct chat keeps its strict one-hop budget; a routed final node
+		// accepts the packet with whatever positive budget remains, because
+		// the initial budget is a property of the whole route.
+		if len(e.routes) == 0 && packet.HopLimit != 1 {
+			e.record(fmt.Errorf("%w: direct chat requires hop limit 1", protocol.ErrInvalidPacket))
+			return
+		}
+		switch packet.Type {
+		case protocol.DataType:
+			e.data(ctx, connection, packet, localID)
+		case protocol.AckType:
+			e.ack(ctx, packet)
+		default:
+			e.record(fmt.Errorf("%w: type %d from a neighbour", protocol.ErrInvalidPacket, packet.Type))
+		}
+		return
+	}
+	e.forward(ctx, connection, link.id, packet)
+}
+
+// forward relays one transit DATA/ACK toward its routed destination. The
+// Engine stores nothing and answers no ACK for transit; failures stay
+// observable through LastError.
+func (e *Engine) forward(
+	ctx context.Context, incoming transport.ConnectionID, peer identity.NodeID,
+	packet protocol.Packet,
+) {
+	if len(e.routes) == 0 {
 		e.record(fmt.Errorf("%w: packet for another destination", protocol.ErrInvalidPacket))
 		return
 	}
-	if packet.HopLimit != 1 {
-		e.record(fmt.Errorf("%w: direct chat requires hop limit 1", protocol.ErrInvalidPacket))
+	if packet.Type != protocol.DataType && packet.Type != protocol.AckType {
+		e.record(fmt.Errorf("%w: type %d is not forwardable", protocol.ErrInvalidPacket, packet.Type))
 		return
 	}
-	switch packet.Type {
-	case protocol.DataType:
-		e.data(ctx, connection, packet, localID)
-	case protocol.AckType:
-		e.ack(ctx, packet)
-	default:
-		e.record(fmt.Errorf("%w: type %d from a neighbour", protocol.ErrInvalidPacket, packet.Type))
+	route, known := e.routes[packet.Destination]
+	if !known {
+		e.record(fmt.Errorf("%w: %s", ErrNoRoute, packet.Destination))
+		return
+	}
+	if route.NextHop == peer {
+		e.record(fmt.Errorf("%w: %s via %s", ErrRoutingLoop, packet.Destination, peer))
+		return
+	}
+	if packet.HopLimit <= 1 {
+		e.record(fmt.Errorf("%w: %s", ErrHopLimitExhausted, packet.Destination))
+		return
+	}
+	connection, known := e.LinkFor(route.NextHop)
+	if !known {
+		e.record(fmt.Errorf("%w: next hop %s is not a neighbour", ErrNoNeighborLink, route.NextHop))
+		return
+	}
+	transit := protocol.Packet{
+		Version: packet.Version, ID: packet.ID, Origin: packet.Origin,
+		Destination: packet.Destination, Type: packet.Type,
+		HopLimit: packet.HopLimit - 1,
+	}
+	if packet.Type == protocol.DataType {
+		transit.Data = packet.Data
+	} else {
+		transit.Ack = packet.Ack
+	}
+	frame, err := protocol.Encode(transit)
+	if err != nil {
+		e.record(fmt.Errorf("encode transit %d: %w", packet.Type, err))
+		return
+	}
+	// The Engine mutex is not held across the transport call.
+	if err := e.transport.Send(ctx, connection, frame); err != nil {
+		e.record(fmt.Errorf("forward on %q: %w", connection, err))
 	}
 }
 
@@ -302,23 +384,67 @@ func (e *Engine) data(
 	// A repeated DATA is answered with the same ACK again; nothing new is
 	// stored and the duplicate flag stays observable to future debugging.
 	_ = duplicate
+	ack := protocol.Packet{
+		Version: protocol.Version, Origin: localID,
+		Destination: packet.Origin, Type: protocol.AckType,
+		Ack: &protocol.Ack{MessageID: packet.Data.MessageID},
+	}
+	if len(e.routes) == 0 {
+		// Direct chat answers on the incoming link as before.
+		id, err := protocol.NewPacketID()
+		if err != nil {
+			e.record(fmt.Errorf("create ACK ID: %w", err))
+			return
+		}
+		ack.ID = id
+		ack.HopLimit = 1
+		frame, err := protocol.Encode(ack)
+		if err != nil {
+			e.record(fmt.Errorf("encode ACK: %w", err))
+			return
+		}
+		if err := e.transport.Send(ctx, connection, frame); err != nil {
+			e.record(fmt.Errorf("send ACK on %q: %w", connection, err))
+		}
+		return
+	}
+	// Routed mode: the final author may be several hops away, so the ACK
+	// follows the static route toward the origin.
+	if err := e.sendRouted(ctx, packet.Origin, func(hopLimit uint32, id protocol.PacketID) (protocol.Packet, error) {
+		ack.ID = id
+		ack.HopLimit = hopLimit
+		return ack, nil
+	}); err != nil {
+		e.record(fmt.Errorf("send ACK to %s: %w", packet.Origin, err))
+	}
+}
+
+// sendRouted creates one new packet addressed to destination through the
+// static route table and hands it to the transport. The transport error is
+// returned unwrapped so callers can match it with errors.Is.
+func (e *Engine) sendRouted(
+	ctx context.Context, destination identity.NodeID,
+	build func(hopLimit uint32, id protocol.PacketID) (protocol.Packet, error),
+) error {
+	nextHop, hopLimit := resolveRoute(e.routes, destination)
 	id, err := protocol.NewPacketID()
 	if err != nil {
-		e.record(fmt.Errorf("create ACK ID: %w", err))
-		return
+		return fmt.Errorf("create packet ID: %w", err)
 	}
-	ack, err := protocol.Encode(protocol.Packet{
-		Version: protocol.Version, ID: id, Origin: localID,
-		Destination: packet.Origin, Type: protocol.AckType, HopLimit: 1,
-		Ack: &protocol.Ack{MessageID: packet.Data.MessageID},
-	})
+	packet, err := build(hopLimit, id)
 	if err != nil {
-		e.record(fmt.Errorf("encode ACK: %w", err))
-		return
+		return fmt.Errorf("build packet: %w", err)
 	}
-	if err := e.transport.Send(ctx, connection, ack); err != nil {
-		e.record(fmt.Errorf("send ACK on %q: %w", connection, err))
+	connection, known := e.LinkFor(nextHop)
+	if !known {
+		return fmt.Errorf("%w: %s", ErrNoNeighborLink, nextHop)
 	}
+	frame, err := protocol.Encode(packet)
+	if err != nil {
+		return fmt.Errorf("encode packet: %w", err)
+	}
+	// The Engine mutex is not held across the transport call.
+	return e.transport.Send(ctx, connection, frame)
 }
 
 // ack marks the peer-confirmed outgoing message delivered. A foreign or
