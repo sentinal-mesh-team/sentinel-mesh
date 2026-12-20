@@ -1,10 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:mobile/app/app_dependencies.dart';
 import 'package:mobile/app/sentinel_app.dart';
 import 'package:mobile/domain/models/offline_area.dart';
+import 'package:mobile/features/map/presentation/flutter_map_renderer.dart';
 import 'package:mobile/presentation/material.dart';
 
 import 'demo_mvp_repositories.dart';
+import 'support/local_tiles.dart';
 
 void main() {
   test('географический прямоугольник и оценка размера', () {
@@ -41,6 +44,7 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
     expect(find.text('Карта без подложки'), findsOneWidget);
+    expect(find.byType(TileLayer), findsNothing);
     expect(find.textContaining('Участники · 0'), findsOneWidget);
     expect(find.text('61.78930, 34.35910'), findsNothing);
 
@@ -71,6 +75,50 @@ void main() {
       tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
       ThemeMode.dark,
     );
+  });
+
+  testWidgets('production подключает каталог локальных тайлов к карте', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final directory = copyLocalTileFixtures();
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final dependencies = AppDependencies.production(
+      localTileDirectory: directory.path,
+    );
+    addTearDown(dependencies.dispose);
+    expect(
+      (dependencies.mapRenderer as FlutterMapRenderer).localTileDirectory,
+      directory.path,
+    );
+
+    await tester.pumpWidget(MyApp(dependencies: dependencies));
+    await tester.pumpAndSettle();
+    // go_router сохраняет активную вкладку между тестами: на вкладке карты
+    // совпадут подпись навигации и заголовок, на других — только подпись.
+    final mapTab = find.text('Карта');
+    if (mapTab.evaluate().length == 1) {
+      await tester.tap(mapTab);
+      await tester.pumpAndSettle();
+    }
+    await pumpTilesStable(tester, MyApp(dependencies: dependencies));
+    expect(tester.takeException(), isNull);
+    expect(find.byType(TileLayer), findsOneWidget);
+    final tileLayer = tester.widget<TileLayer>(find.byType(TileLayer));
+    expect(tileLayer.urlTemplate, '${directory.path}/{z}/{x}/{y}.png');
+    expect(tileLayer.tileProvider.supportsCancelLoading, isTrue);
+    expect(find.text('Локальная подложка'), findsOneWidget);
+    // Фикстуры покрывают z14 вокруг Петрозаводска; на z2 их нет, поэтому
+    // подложка честно помечена недоступной. Реальное чтение и декодирование
+    // тайлов проверяет flutter_map_renderer_test.dart через провайдер.
+    expect(find.text('Подложка недоступна'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('выбор области не создаёт фиктивную загрузку', (tester) async {

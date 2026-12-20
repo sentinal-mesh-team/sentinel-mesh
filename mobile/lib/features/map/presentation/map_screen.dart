@@ -42,8 +42,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       details: [
         const StatusBanner(
           icon: Icons.info_outline_rounded,
-          text:
-              'Картографическая подложка и источник участников пока не подключены.',
+          text: 'Источник участников сети пока не подключён.',
         ),
         const SectionTitle('Моё положение'),
         location.when(

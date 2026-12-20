@@ -40,6 +40,7 @@ final class AppDependencies {
     NetworkRepository? network,
     ChatRepository? chat,
     Future<void> Function()? disposeNetwork,
+    String? localTileDirectory,
   }) {
     final selectedLocation = location ?? UnavailableLocationProvider();
     final settings = SessionSettingsRepository();
@@ -50,7 +51,7 @@ final class AppDependencies {
       chat: chat ?? UnavailableChatRepository(),
       offlineMaps: UnavailableOfflineMapsRepository(),
       settings: settings,
-      mapRenderer: const FlutterMapRenderer(),
+      mapRenderer: FlutterMapRenderer(localTileDirectory: localTileDirectory),
       dispose: () async {
         final errors = <Object>[];
         // One failing step must not skip the remaining release work.

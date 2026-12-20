@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -7,13 +12,26 @@ import 'map_renderer.dart';
 
 /// flutter_map выполняет жесты, масштаб и маркеры. Сетевые тайлы не запрашиваются.
 final class FlutterMapRenderer implements MapRenderer {
-  const FlutterMapRenderer();
+  const FlutterMapRenderer({this.localTileDirectory});
+
+  /// Каталог растровых тайлов прототипа `<каталог>/<z>/<x>/<y>.png`
+  /// (XYZ без инверсии Y, PNG 256×256). Источник карт для MVP согласуется
+  /// отдельно. `null` сохраняет режим «Карта без подложки».
+  final String? localTileDirectory;
+
+  /// flutter_map показывает состояние ошибки только при заданном
+  /// errorImage: без него ошибочный тайл не помечается готовым к
+  /// отображению. Содержимое подменяет заглушка из tileBuilder.
+  static final ImageProvider _errorTileImage = MemoryImage(
+    TileProvider.transparentImage,
+  );
 
   @override
   Widget build(BuildContext context, MapScene scene) {
     final colors = Theme.of(context).colorScheme;
     final selection = scene.selection;
     final ownPoint = scene.ownPoint;
+    final directory = localTileDirectory;
     return ClipRRect(
       borderRadius: BorderRadius.circular(24),
       child: FlutterMap(
@@ -35,6 +53,15 @@ final class FlutterMapRenderer implements MapRenderer {
         ),
         children: [
           ColoredBox(color: colors.surfaceContainerHighest),
+          if (directory != null)
+            TileLayer(
+              key: ValueKey('local-tiles:$directory'),
+              urlTemplate: '$directory/{z}/{x}/{y}.png',
+              tileProvider: _CancellableFileTileProvider(),
+              errorImage: _errorTileImage,
+              tileBuilder: (context, tile, tileImage) =>
+                  tileImage.loadError ? _unavailableTile(context) : tile,
+            ),
           PolygonLayer(
             polygons: [
               if (selection != null)
@@ -94,8 +121,33 @@ final class FlutterMapRenderer implements MapRenderer {
                 ),
             ],
           ),
-          const Positioned(left: 12, bottom: 12, child: _MapBadge()),
+          Positioned(
+            left: 12,
+            bottom: 12,
+            child: _MapBadge(covered: directory != null),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _unavailableTile(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: colors.errorContainer),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Text(
+              'Подложка недоступна',
+              textAlign: TextAlign.center,
+              style: Theme.of(
+                context,
+              ).textTheme.labelSmall?.copyWith(color: colors.onErrorContainer),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -129,16 +181,125 @@ final class FlutterMapRenderer implements MapRenderer {
 }
 
 class _MapBadge extends StatelessWidget {
-  const _MapBadge();
+  const _MapBadge({required this.covered});
+
+  final bool covered;
+
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
       color: Theme.of(context).colorScheme.surface.withValues(alpha: .92),
       borderRadius: BorderRadius.circular(10),
     ),
-    child: const Padding(
-      padding: EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      child: Text('Карта без подложки'),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      child: Text(covered ? 'Локальная подложка' : 'Карта без подложки'),
     ),
   );
+}
+
+/// Файловый провайдер с поддержкой отмены flutter_map: при удалении тайла
+/// или пересоздании слоя незавершённые запросы завершаются прозрачным
+/// изображением и не выводят ошибки в глобальный обработчик Flutter.
+/// Ошибки живых тайлов идут штатным путём flutter_map и показываются
+/// заглушкой из tileBuilder.
+final class _CancellableFileTileProvider extends TileProvider {
+  @override
+  bool get supportsCancelLoading => true;
+
+  @override
+  ImageProvider getImageWithCancelLoadingSupport(
+    TileCoordinates coordinates,
+    TileLayer options,
+    Future<void> cancelLoading,
+  ) => _CancellableFileImage(
+    file: File(getTileUrl(coordinates, options)),
+    cancelLoading: cancelLoading,
+  );
+}
+
+final class _CancellableFileImage extends ImageProvider<_CancellableFileImage> {
+  _CancellableFileImage({required this.file, required this.cancelLoading});
+
+  final File file;
+  final Future<void> cancelLoading;
+
+  @override
+  Future<_CancellableFileImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<_CancellableFileImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) => MultiFrameImageStreamCompleter(
+    codec: _loadAsync(key, decode),
+    scale: 1,
+    debugLabel: key.file.path,
+  );
+
+  // Чтение и отмена завершаются в произвольном порядке. Отмена
+  // фиксируется до запуска декодирования заглушки и детерминированно
+  // побеждает позднюю ошибку чтения; проигравший декодер освобождается.
+  Future<ui.Codec> _loadAsync(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) {
+    var settled = false;
+    var cancelled = false;
+    final result = Completer<ui.Codec>();
+
+    void settleCodec(ui.Codec codec) {
+      if (settled) {
+        codec.dispose();
+        return;
+      }
+      settled = true;
+      result.complete(codec);
+    }
+
+    Future<void> settleError(Object error, StackTrace stackTrace) async {
+      // Отмена фиксируется своей микрозадачей, которая при удалении
+      // тайла может быть запланирована раньше ошибки чтения: уступаем
+      // очередь микрозадач, чтобы решение принималось по факту отмены.
+      await Future<void>.delayed(Duration.zero);
+      // Ошибка уже разрешённого или отменённого запроса не идёт в
+      // комплетер: живой тайл получает ошибку штатным путём flutter_map,
+      // а отменённый не имеет слушателей и обязан осесть без ошибки.
+      if (settled || cancelled) return;
+      settled = true;
+      result.completeError(error, stackTrace);
+    }
+
+    // Живой тайл: штатная ошибка доходит до flutter_map и показывает
+    // заглушку из tileBuilder.
+    unawaited(
+      _readAndDecode(key, decode).then(settleCodec, onError: settleError),
+    );
+    // Удалённый тайл: прозрачное изображение никогда не показывается.
+    unawaited(
+      cancelLoading.then((_) {
+        cancelled = true;
+        return _decodeTransparent(
+          decode,
+        ).then(settleCodec, onError: settleError);
+      }),
+    );
+    return result.future;
+  }
+
+  Future<ui.Codec> _readAndDecode(
+    _CancellableFileImage key,
+    ImageDecoderCallback decode,
+  ) async {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(
+      await key.file.readAsBytes(),
+    );
+    return decode(buffer);
+  }
+
+  Future<ui.Codec> _decodeTransparent(ImageDecoderCallback decode) =>
+      ui.ImmutableBuffer.fromUint8List(
+        TileProvider.transparentImage,
+      ).then((buffer) => decode(buffer));
 }
