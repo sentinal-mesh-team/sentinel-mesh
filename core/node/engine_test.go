@@ -165,6 +165,57 @@ func waitFor(t *testing.T, condition func() bool) {
 	t.Fatal("condition not reached")
 }
 
+// connectPair публикует Connected для обоих транспортов так, чтобы оба
+// события оказались в FIFO-очередях до первого HELLO. Для каждого
+// подключения создаётся новый общий барьер отправки: прежний уже закрыт и
+// не задерживает HELLO при переподключении. Барьер освобождается после
+// обеих публикаций, в том числе при ошибке.
+func connectPair(
+	ctx context.Context,
+	t *testing.T,
+	a, b *memoryTransport,
+	aConnection, bConnection transport.ConnectionID,
+) {
+	t.Helper()
+	gate := make(chan struct{})
+	for _, link := range []*memoryTransport{a, b} {
+		link.mu.Lock()
+		link.sendGate = gate
+		link.mu.Unlock()
+	}
+	defer close(gate)
+	if err := a.emit(ctx, transport.Event{Type: transport.Connected, Connection: aConnection}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.emit(ctx, transport.Event{Type: transport.Connected, Connection: bConnection}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitNeighbours ждёт у обоих узлов ожидаемое число соседей; при тайм-ауте
+// выводит фазу, соседей, счётчики отправок и последние ошибки. Тайм-аут не
+// превышает общий лимит waitFor.
+func waitNeighbours(
+	t *testing.T,
+	phase string,
+	expected int,
+	a, b *Engine,
+	aLink, bLink *memoryTransport,
+) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(a.Neighbors()) == expected && len(b.Neighbors()) == expected {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf(
+		"%s: соседи A=%+v B=%+v, отправки A=%d B=%d, LastError A=%v B=%v",
+		phase, a.Neighbors(), b.Neighbors(), aLink.sendCount(), bLink.sendCount(), a.LastError(), b.LastError(),
+	)
+}
+
 func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 	a, aLink, aProfile := testNode(t, "Узел А")
 	b, bLink, bProfile := testNode(t, "Узел Б")
@@ -180,29 +231,19 @@ func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 	}
 	aLink.link("a-b", bLink, "b-a")
 	bLink.link("b-a", aLink, "a-b")
-	gate := make(chan struct{})
-	aLink.sendGate = gate
-	bLink.sendGate = gate
-	if err := aLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "a-b"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := bLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "b-a"}); err != nil {
-		t.Fatal(err)
-	}
-	close(gate)
-	waitFor(t, func() bool { return len(a.Neighbors()) == 1 && len(b.Neighbors()) == 1 })
+	// Начальное подключение: Connected обоих узлов попадает в FIFO-очереди
+	// до первого HELLO, как требует контракт транспорта.
+	connectPair(ctx, t, aLink, bLink, "a-b", "b-a")
+	waitNeighbours(t, "начальное подключение", 1, a, b, aLink, bLink)
 	if got := a.Neighbors()[0]; got.NodeID != bProfile.ID || got.Name != bProfile.Name || got.Connection != "a-b" || got.LastSeen.IsZero() {
 		t.Fatalf("A neighbour: %+v", got)
 	}
 	if got := b.Neighbors()[0]; got.NodeID != aProfile.ID || got.Name != aProfile.Name || got.Connection != "b-a" {
 		t.Fatalf("B neighbour: %+v", got)
 	}
+	// Повторный Connected с тем же линком Engine игнорирует: HELLO не будет.
 	if err := aLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "a-b"}); err != nil {
 		t.Fatal(err)
-	}
-	time.Sleep(10 * time.Millisecond)
-	if aLink.sendCount() != 1 {
-		t.Fatal("duplicate connect sent another HELLO")
 	}
 	for _, entry := range []struct {
 		link *memoryTransport
@@ -212,16 +253,31 @@ func TestTwoNodesExchangeHelloAndDisconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitFor(t, func() bool { return len(a.Neighbors()) == 0 && len(b.Neighbors()) == 0 })
-	if err := aLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "a-b"}); err != nil {
-		t.Fatal(err)
+	// Дубликат Connected стоит в той же FIFO-очереди раньше Disconnected:
+	// после опустошения соседей лишний HELLO уже был бы виден в счётчике.
+	waitNeighbours(t, "разрыв", 0, a, b, aLink, bLink)
+	if aLink.sendCount() != 1 || bLink.sendCount() != 1 {
+		t.Fatalf(
+			"разрыв: лишний HELLO, соседи A=%+v B=%+v, отправки A=%d B=%d, LastError A=%v B=%v",
+			a.Neighbors(), b.Neighbors(), aLink.sendCount(), bLink.sendCount(), a.LastError(), b.LastError(),
+		)
 	}
-	if err := bLink.emit(ctx, transport.Event{Type: transport.Connected, Connection: "b-a"}); err != nil {
-		t.Fatal(err)
+	// Переподключение: новый барьер держит Connected обоих узлов в очередях
+	// до первого HELLO, иначе Received обгонит Connected, и Engine корректно
+	// отклонит пакет неизвестного линка.
+	connectPair(ctx, t, aLink, bLink, "a-b", "b-a")
+	waitNeighbours(t, "переподключение", 1, a, b, aLink, bLink)
+	if a.LastError() != nil || b.LastError() != nil {
+		t.Fatalf(
+			"переподключение: неожиданная ошибка, соседи A=%+v B=%+v, LastError A=%v B=%v",
+			a.Neighbors(), b.Neighbors(), a.LastError(), b.LastError(),
+		)
 	}
-	waitFor(t, func() bool { return len(a.Neighbors()) == 1 && len(b.Neighbors()) == 1 })
 	if aLink.sendCount() != 2 || bLink.sendCount() != 2 {
-		t.Fatal("reconnect did not exchange HELLO")
+		t.Fatalf(
+			"переподключение: HELLO не обменялись, соседи A=%+v B=%+v, LastError A=%v B=%v",
+			a.Neighbors(), b.Neighbors(), a.LastError(), b.LastError(),
+		)
 	}
 	if err := a.Stop(); err != nil {
 		t.Fatal(err)
