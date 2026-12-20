@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 func migrate(ctx context.Context, db *sql.DB) (err error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -67,6 +67,29 @@ func migrate(ctx context.Context, db *sql.DB) (err error) {
 			return fmt.Errorf("migration 2: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
+			return err
+		}
+	}
+	if version < 3 {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE transit_messages (
+			seq INTEGER PRIMARY KEY,
+			origin_id BLOB NOT NULL CHECK(length(origin_id) = 32),
+			destination_id BLOB NOT NULL CHECK(length(destination_id) = 32),
+			message_id BLOB NOT NULL CHECK(length(message_id) = 16),
+			text TEXT NOT NULL,
+			created_at INTEGER NOT NULL CHECK(created_at > 0),
+			enqueued_at INTEGER NOT NULL CHECK(enqueued_at > 0),
+			expires_at INTEGER NOT NULL CHECK(expires_at > enqueued_at),
+			UNIQUE(origin_id, message_id)
+		)`); err != nil {
+			return fmt.Errorf("миграция 3: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx,
+			"CREATE INDEX idx_transit_destination ON transit_messages(destination_id, seq)",
+		); err != nil {
+			return fmt.Errorf("миграция 3: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
 			return err
 		}
 	}

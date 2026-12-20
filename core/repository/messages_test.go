@@ -60,7 +60,7 @@ func outgoingRow(t *testing.T, db *Database, local, peer identity.NodeID, text s
 	return stored
 }
 
-func TestMigrationV2KeepsProfileAndReopens(t *testing.T) {
+func TestMigrationKeepsProfileAndReopens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sentinel.db")
 	first, err := Open(path)
 	if err != nil {
@@ -89,8 +89,8 @@ func TestMigrationV2KeepsProfileAndReopens(t *testing.T) {
 	if err := second.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version %d, want 2", version)
+	if version != schemaVersion {
+		t.Fatalf("версия схемы %d, ожидалась актуальная %d", version, schemaVersion)
 	}
 }
 
