@@ -31,7 +31,7 @@
 
 | Кандидат | Офлайн-хранение и распространение | Атрибуция и ограничения |
 |---|---|---|
-| **Данные OSM через Geofabrik → собственный рендер → ZIP с каталогом PNG XYZ** | Экстракты Geofabrik распространяются под [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/): допускается использование для любых целей, но [производные базы сохраняют ту же лицензию](https://www.geofabrik.de/en/data/download.html), а источник нужно указывать. Локальное хранение, обработка и распространение пакета разрешены при выполнении условий ODbL (раздел 6 документа). Растровую подложку рендерим самостоятельно — право на оформление остаётся за нами. | Атрибуция «© OpenStreetMap contributors» обязательна ([правила OSMF](https://osmfoundation.org/wiki/Licence/Attribution_Guidelines)); условия ODbL — сохранение лицензии производной базы ([4.4](https://opendatacommons.org/licenses/odbl/1-0/)), уведомления ([4.2–4.3](https://opendatacommons.org/licenses/odbl/1-0/)) и предоставление получателям машинно-читаемой производной базы или описания изменений ([4.6](https://opendatacommons.org/licenses/odbl/1-0/)). Страница [Северо-Западного федерального округа](https://download.geofabrik.de/russia/northwestern-fed-district.html) публикует датированные копии архивов (например `northwestern-fed-district-260101.osm.pbf`, данные до 2026-01-01 23:59 UTC) — основа воспроизводимости. |
+| **Данные OSM через Geofabrik → собственный рендер → ZIP с каталогом PNG XYZ** | Экстракты Geofabrik распространяются под [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/): допускается использование для любых целей, но [производные базы сохраняют ту же лицензию](https://www.geofabrik.de/en/data/download.html), а источник нужно указывать. Локальное хранение, обработка и распространение пакета разрешены при выполнении условий ODbL (раздел 6 документа). Растровую подложку рендерим самостоятельно — право на оформление остаётся за нами. | Атрибуция «© OpenStreetMap contributors» обязательна ([правила OSMF](https://osmfoundation.org/wiki/Licence/Attribution_Guidelines)); условия ODbL — сохранение лицензии производной базы ([4.4](https://opendatacommons.org/licenses/odbl/1-0/)), уведомления ([4.2–4.3](https://opendatacommons.org/licenses/odbl/1-0/)) и предоставление получателям машинно-читаемой производной базы или описания изменений ([4.6](https://opendatacommons.org/licenses/odbl/1-0/)). Страница [Северо-Западного федерального округа](https://download.geofabrik.de/russia/northwestern-fed-district.html) публикует датированные копии архивов (например `northwestern-fed-district-260101.osm.pbf`, метка времени публикации в каталоге — 2026-01-01 23:59 UTC) — основа воспроизводимости. |
 | **Protomaps Basemap (PMTiles)** | [Готовая векторная базовая карта (basemap)](https://docs.protomaps.com/basemaps/downloads) распространяется как скачиваемый PMTiles под ODbL как Produced Work; регион извлекается командой `pmtiles extract`, ежедневные сборки снабжены хешами BLAKE3. Хранение и распространение пакета допустимы; авторы рекомендуют копировать файл в собственное хранилище, URL сборок могут меняться. | Атрибуция OSM обязательна. [Дополнительные условия зависят от слоёв](https://github.com/protomaps/basemaps/blob/main/LICENSE_DATA.md): landcover (ESA WorldCover) — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), который требует сохранить указание авторства, дать ссылку на лицензию и отметить внесённые изменения — одного текста лицензии в пакете недостаточно; стандартные POI-иконки — MIT (уведомление сохраняется в пакете), Natural Earth — public domain. Для текущего XYZ-рендерера PMTiles требует дополнительного рендера в PNG. |
 
 **Исключено:** скачивание готового города с `tile.openstreetmap.org`. Официальная
@@ -98,10 +98,14 @@
    открыть «raw directory index» и взять **датированную** копию, а не `-latest`:
    `northwestern-fed-district-YYMMDD.osm.pbf` (исходная база для лицензии) и
    `northwestern-fed-district-YYMMDD-free.gpkg.zip` той же даты (готовые слои для QGIS).
-2. Зафиксировать в manifest: точный URL каждого файла; дату данных — по колонке «date»
-   записи выбранного `.osm.pbf` в raw directory index. Это метаданные конкретного снимка:
-   имя файла `YYMMDD` — только метка, а строка «contains all OSM data up to …» на странице
-   региона относится к текущему `-latest` и для датированной копии не используется.
+2. Зафиксировать в manifest: точный URL каждого файла; метку времени публикации
+   выбранного файла — колонка «date» (Last modified) записи в raw directory index. Она
+   отражает время публикации файла и не подтверждает временную границу данных OSM:
+   граница данных берётся из встроенных метаданных выбранного `.osm.pbf`
+   (`osmosis_replication_timestamp` в заголовке PBF, например командой
+   `osmium fileinfo -e`), а если инструмент недоступен — в manifest записывается
+   `unknown`. Имя файла `YYMMDD` границей данных не является; строка «contains all OSM
+   data up to …» на странице региона относится к текущему `-latest`.
    Локально вычислить SHA-256 обоих файлов. На сервере Geofabrik публикуются `.md5` —
    использовать их как дополнительную проверку целостности, но в manifest записывать
    именно SHA-256, вычисленный после загрузки.
@@ -122,12 +126,15 @@
 
    - Единицы ширин линий — **миллиметры бумаги** (`width_unit: MM`); значения ниже — в мм.
    - Условия «виден на масштабе z» реализуются диапазонами **знаменателя масштаба**
-     (`minimumScale`/`maximumScale` правил), а не отдельными проектами. Знаменатель для
-     центра Петрозаводска: `M(z) = 156543,03392 · cos(61,79°) / 2^z · 96 / 0,0254` →
-     `z12 = 70000`, `z13 = 35000`, `z14 = 17500`, `z15 = 8500`, `z16 = 4300`; диапазон
-     «на z12–13» — от 17500 до 70000 включительно, и так далее по скрипту.
+     правил, а не отдельными проектами. По `isScaleOK` правило активно при
+     `maximumScale ≤ знаменатель < minimumScale` (0 — без ограничения). Для центра
+     Петрозаводска `M(z) = 156543,03392 · cos(61,79°) / 2^z · 96 / 0,0254` даёт
+     `z12 ≈ 68300`, `z13 ≈ 34150`, `z14 ≈ 17070`, `z15 ≈ 8540`, `z16 ≈ 4270`. Границы
+     правил — середины между соседними знаменателями (`51200`, `25600`, `12800`, `6400`),
+     поэтому каждый масштаб попадает ровно в одно правило даже при заметном отклонении
+     знаменателя от M(z).
    - Порядок наложения слоёв задан явно (custom layer order; первый элемент списка —
-     нижний слой, последний — верхний): `landuse → water → buildings → roads → places`,
+     верхний слой, рисуется последним): `places → roads → buildings → water → landuse`,
      то есть подписи всегда поверх дорог.
    - Подписи `places` — поле `name`, шрифт Noto Sans Regular с белым буфером 0,6 мм,
      размеры: 10 pt на z12–13, 12 pt на z14–15, 14 pt на z16; дороги подписями не
@@ -154,7 +161,10 @@
    os.makedirs(STYLE_DIR, exist_ok=True)
    os.makedirs(os.path.dirname(PROJECT), exist_ok=True)
 
-   SCALE_Z12, SCALE_Z13, SCALE_Z14, SCALE_Z15, SCALE_Z16 = 70000, 35000, 17500, 8500, 4300
+   # Ориентировочные знаменатели масштабов центра Петрозаводска (M(z) выше).
+   SCALE_Z12, SCALE_Z13, SCALE_Z14, SCALE_Z15, SCALE_Z16 = 68300, 34150, 17070, 8540, 4270
+   # Границы правил — середины между знаменателями соседних масштабов.
+   BOUND_12_13, BOUND_13_14, BOUND_14_15, BOUND_15_16 = 51200, 25600, 12800, 6400
 
    project = QgsProject.instance()
    # Консоль QGIS может быть привязана к проекту с чужими слоями: явно
@@ -175,58 +185,62 @@
    roads = add_layer("gis_osm_roads_free_1")
    places = add_layer("gis_osm_places_free_1")
 
-   def line_rule(classes, color, width_mm, min_scale, max_scale):
+   def line_rule(classes, color, width_mm, maximum_scale, minimum_scale):
+       # В конструкторе правила сначала maximumScale (меньший знаменатель,
+       # сильнее приближение), затем minimumScale (больший знаменатель,
+       # сильнее отдаление).
        symbol = QgsLineSymbol.createSimple({
            "line_color": color, "line_width": str(width_mm),
            "width_unit": "MM", "capstyle": "round", "joinstyle": "round",
        })
        names = ", ".join(f"'{value}'" for value in classes)
        return QgsRuleBasedRenderer.Rule(
-           symbol, min_scale, max_scale, f'"fclass" IN ({names})')
+           symbol, maximum_scale, minimum_scale, f'"fclass" IN ({names})')
 
-   def road_group(classes, color, width_1213, width_14, width_1516, first_scale):
-       # Диапазоны: [first_scale..SCALE_Z14] (первые масштабы группы), z14, z15–16.
+   def road_group(classes, color, width_1213, width_14, width_1516, first_minimum):
+       # Фазы группы: z12–13 (для поздних групп — только z13), z14, z15–16.
        root = QgsRuleBasedRenderer.Rule(None)
-       for min_scale, max_scale, width in [
-           (first_scale, SCALE_Z14, width_1213),
-           (SCALE_Z14, SCALE_Z15, width_14),
-           (SCALE_Z15, 0, width_1516),  # 0 = без ближней границы
+       for maximum_scale, minimum_scale, width in [
+           (BOUND_13_14, first_minimum, width_1213),
+           (BOUND_14_15, BOUND_13_14, width_14),
+           (0, BOUND_14_15, width_1516),
        ]:
-           root.appendChild(line_rule(classes, color, width, min_scale, max_scale))
+           root.appendChild(line_rule(
+               classes, color, width, maximum_scale, minimum_scale))
        return root
 
    roads_root = QgsRuleBasedRenderer.Rule(None)
    roads_root.appendChild(road_group(
        ["motorway", "trunk", "motorway_link", "trunk_link"],
-       "#E892A2", 1.0, 1.6, 2.4, SCALE_Z12))
+       "#E892A2", 1.0, 1.6, 2.4, 0))
    roads_root.appendChild(road_group(
        ["primary", "secondary", "primary_link", "secondary_link"],
-       "#FCD6A4", 0.8, 1.3, 2.0, SCALE_Z12))
+       "#FCD6A4", 0.8, 1.3, 2.0, 0))
    roads_root.appendChild(road_group(
        ["tertiary", "tertiary_link", "unclassified", "residential",
         "living_street", "service"],
-       "#FFFFFF", 0.5, 0.8, 1.2, SCALE_Z13))
+       "#FFFFFF", 0.5, 0.8, 1.2, BOUND_12_13))
    roads.setRenderer(QgsRuleBasedRenderer(roads_root))
 
    landuse_root = QgsRuleBasedRenderer.Rule(None)
    landuse_root.appendChild(QgsRuleBasedRenderer.Rule(
        QgsFillSymbol.createSimple({"color": "#ADD19E", "outline_style": "no"}),
-       SCALE_Z12, 0, "\"fclass\" IN ('forest', 'wood')"))
+       0, 0, "\"fclass\" IN ('forest', 'wood')"))
    landuse.setRenderer(QgsRuleBasedRenderer(landuse_root))
 
    water.setRenderer(QgsRuleBasedRenderer(QgsRuleBasedRenderer.Rule(
        QgsFillSymbol.createSimple({
            "color": "#AAD3DF", "outline_color": "#9CBEC9",
            "outline_width": "0.4", "outline_width_unit": "MM"}),
-       SCALE_Z12, 0)))
+       0, 0)))
 
    buildings.setRenderer(QgsRuleBasedRenderer(QgsRuleBasedRenderer.Rule(
        QgsFillSymbol.createSimple({
            "color": "#D9D0C9", "outline_color": "#C0B4A8",
            "outline_width": "0.4", "outline_width_unit": "MM"}),
-       SCALE_Z14, 0)))
+       0, BOUND_13_14)))
 
-   def label_rule(size_pt, min_scale, max_scale):
+   def label_rule(size_pt, maximum_scale, minimum_scale):
        settings = QgsPalLayerSettings()
        settings.fieldName = "name"
        settings.placement = QgsPalLayerSettings.AroundPoint
@@ -243,20 +257,21 @@
        buffer.setColor(QColor("#FFFFFF"))
        text_format.setBuffer(buffer)
        settings.setFormat(text_format)
-       return QgsRuleBasedLabeling.Rule(settings, min_scale, max_scale)
+       return QgsRuleBasedLabeling.Rule(settings, maximum_scale, minimum_scale)
 
    labeling_root = QgsRuleBasedLabeling.Rule(None)
-   labeling_root.appendChild(label_rule(10, SCALE_Z12, SCALE_Z14))  # z12–13
-   labeling_root.appendChild(label_rule(12, SCALE_Z14, SCALE_Z15))  # z14–15
-   labeling_root.appendChild(label_rule(14, SCALE_Z15, 0))          # z16
+   labeling_root.appendChild(label_rule(10, BOUND_13_14, 0))            # z12–13
+   labeling_root.appendChild(label_rule(12, BOUND_15_16, BOUND_13_14))  # z14–15
+   labeling_root.appendChild(label_rule(14, 0, BOUND_15_16))            # z16
    places.setLabeling(QgsRuleBasedLabeling(labeling_root))
    places.setLabelsEnabled(True)
 
    layer_tree = project.layerTreeRoot()
    layer_tree.setHasCustomLayerOrder(True)
-   # Порядок отрисовки: первый элемент — нижний слой, последний — верхний.
-   layer_tree.setCustomLayerOrder([
-       landuse.id(), water.id(), buildings.id(), roads.id(), places.id()])
+   # Порядок отрисовки: первый элемент списка — верхний слой (рисуется
+   # последним), последний элемент — нижний. Подписи всегда поверх дорог.
+   layer_tree.setCustomLayerOrderByIds([
+       places.id(), roads.id(), buildings.id(), water.id(), landuse.id()])
 
    for layer, name in [(landuse, "landuse"), (water, "water"),
                        (buildings, "buildings"), (roads, "roads"),
@@ -350,7 +365,8 @@ petrozavodsk-center/
     "region": "northwestern-fed-district",
     "url_osm_pbf": "<URL датированного .osm.pbf>",
     "url_gpkg": "<URL датированного .gpkg.zip>",
-    "osm_data_date": "<метка времени выбранного .osm.pbf из raw directory index>",
+    "osm_pbf_last_modified": "<метка времени файла из raw directory index>",
+    "osm_data_date": "<osmosis_replication_timestamp из заголовка PBF или \"unknown\">",
     "sha256_osm_pbf": "<…>",
     "sha256_gpkg": "<…>"
   },
