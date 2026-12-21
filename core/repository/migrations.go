@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 3
+const schemaVersion = 4
 
 func migrate(ctx context.Context, db *sql.DB) (err error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -90,6 +90,23 @@ func migrate(ctx context.Context, db *sql.DB) (err error) {
 			return fmt.Errorf("миграция 3: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
+			return err
+		}
+	}
+	if version < 4 {
+		// Метаданные пересылки: исходный PacketID подготовленного DATA,
+		// оставшийся бюджет переходов и узел-отправитель для проверки
+		// возврата назад. Строки transit_messages без метаданных
+		// (поставленные в схеме 3) автоматически не отправляются.
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE transit_forwarding (
+			seq INTEGER PRIMARY KEY REFERENCES transit_messages(seq) ON DELETE CASCADE,
+			packet_id BLOB NOT NULL UNIQUE CHECK(length(packet_id) = 16),
+			hop_limit INTEGER NOT NULL CHECK(hop_limit > 0),
+			prev_node BLOB NOT NULL CHECK(length(prev_node) = 32)
+		)`); err != nil {
+			return fmt.Errorf("миграция 4: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
 			return err
 		}
 	}

@@ -53,6 +53,7 @@ type Engine struct {
 	store     MessageStore
 	transport transport.Transport
 	routes    map[identity.NodeID]Route
+	transit   TransitStore
 
 	lifecycle sync.Mutex
 	mu        sync.RWMutex
@@ -252,7 +253,7 @@ func (e *Engine) received(ctx context.Context, connection transport.ConnectionID
 		return
 	}
 	if packet.Type == protocol.HelloType {
-		e.hello(connection, link, localID, packet)
+		e.hello(ctx, connection, link, localID, packet)
 		return
 	}
 	// DATA and ACK are only meaningful from an identified neighbour; a
@@ -283,6 +284,10 @@ func (e *Engine) received(ctx context.Context, connection transport.ConnectionID
 		default:
 			e.record(fmt.Errorf("%w: type %d from a neighbour", protocol.ErrInvalidPacket, packet.Type))
 		}
+		return
+	}
+	if e.transit != nil && packet.Type == protocol.DataType {
+		e.enqueueTransitData(ctx, link.id, packet)
 		return
 	}
 	e.forward(ctx, connection, link.id, packet)
@@ -344,8 +349,8 @@ func (e *Engine) forward(
 
 // hello binds the link to the claimed NodeID after a valid HELLO.
 func (e *Engine) hello(
-	connection transport.ConnectionID, link linkState, localID identity.NodeID,
-	packet protocol.Packet,
+	ctx context.Context, connection transport.ConnectionID, link linkState,
+	localID identity.NodeID, packet protocol.Packet,
 ) {
 	if packet.Origin == localID {
 		e.record(errors.New("peer claimed local NodeID"))
@@ -356,12 +361,21 @@ func (e *Engine) hello(
 		return
 	}
 	e.mu.Lock()
-	if _, exists := e.links[connection]; exists {
+	_, exists := e.links[connection]
+	if exists {
 		e.links[connection] = linkState{
 			id: packet.Origin, name: packet.Hello.Name, lastSeen: time.Now(),
 		}
 	}
 	e.mu.Unlock()
+	if !exists {
+		return
+	}
+	// Повторный HELLO уже идентифицированного соединения не запускает
+	// новую выгрузку очереди.
+	if !link.id.Valid() && e.transit != nil {
+		e.unloadRoutesTo(ctx, packet.Origin)
+	}
 }
 
 // data stores the incoming message and only after a committed save answers
