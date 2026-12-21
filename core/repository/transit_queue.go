@@ -393,3 +393,28 @@ func (q *TransitQueue) ReadyForForwarding(
 	}
 	return entries, nil
 }
+
+// ReadyEntry повторно получает одну запись непосредственно перед отправкой:
+// запись возвращается, только если у неё есть метаданные пересылки и срок
+// ещё не истёк (готовность — по часам очереди).
+func (q *TransitQueue) ReadyEntry(
+	ctx context.Context, destination identity.NodeID, seq int64,
+) (ForwardingEntry, bool, error) {
+	if !destination.Valid() {
+		return ForwardingEntry{}, false, fmt.Errorf("%w: нулевой адресат выборки", ErrTransitInvalid)
+	}
+	now := q.now().UnixMilli()
+	entry, err := scanForwardingEntry(q.db.db.QueryRowContext(ctx,
+		`SELECT `+forwardingColumns+`
+		FROM transit_messages t
+		JOIN transit_forwarding f ON f.seq = t.seq
+		WHERE t.destination_id = ? AND t.seq = ? AND t.expires_at > ?`,
+		destination[:], seq, now))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ForwardingEntry{}, false, nil
+	}
+	if err != nil {
+		return ForwardingEntry{}, false, fmt.Errorf("повторное чтение записи очереди: %w", err)
+	}
+	return entry, true, nil
+}

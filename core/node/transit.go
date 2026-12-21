@@ -34,6 +34,12 @@ type TransitStore interface {
 	ReadyForForwarding(
 		ctx context.Context, destination identity.NodeID, afterSeq int64, limit int,
 	) ([]repository.ForwardingEntry, error)
+
+	// ReadyEntry повторно получает одну запись непосредственно перед
+	// отправкой: запись возвращается, только если срок ещё не истёк.
+	ReadyEntry(
+		ctx context.Context, destination identity.NodeID, seq int64,
+	) (repository.ForwardingEntry, bool, error)
 }
 
 // NewWithTransitQueue включает хранение транзитных DATA: при недоступном
@@ -130,15 +136,25 @@ func (e *Engine) unloadTo(ctx context.Context, destination identity.NodeID) {
 		if len(batch) == 0 {
 			return
 		}
-		for _, entry := range batch {
+		for _, stale := range batch {
+			// Готовность проверяется Repository непосредственно перед
+			// каждой отправкой: запись из порции могла истечь, пока
+			// отправлялась предыдущая.
+			entry, ready, err := e.transit.ReadyEntry(ctx, destination, stale.Seq)
+			if err != nil {
+				e.record(fmt.Errorf("re-read transit queue for %s: %w", destination, err))
+				return
+			}
 			if route.NextHop == entry.Meta.PrevNode {
 				e.record(fmt.Errorf("%w: %s via %s",
 					ErrRoutingLoop, destination, entry.Meta.PrevNode))
-			} else if err := sendPreparedTransit(ctx, e.transport, connection, entry); err != nil {
-				e.record(fmt.Errorf("send queued DATA on %q: %w", connection, err))
-				return
+			} else if ready {
+				if err := sendPreparedTransit(ctx, e.transport, connection, entry); err != nil {
+					e.record(fmt.Errorf("send queued DATA on %q: %w", connection, err))
+					return
+				}
 			}
-			cursor = entry.Seq
+			cursor = stale.Seq
 		}
 		if len(batch) < transitBatchSize {
 			return

@@ -95,7 +95,8 @@ type transitStand struct {
 	bLink   *recordingTransport
 	cLink   *recordingTransport
 
-	connections int
+	abConn, bcConn [2]transport.ConnectionID
+	connections    int
 }
 
 func newTransitStand(t *testing.T) *transitStand {
@@ -138,7 +139,44 @@ func (s *transitStand) connectPairSync(
 		aConnection, bConnection)
 	waitForNeighbor(s.t, aNode.engine, bNode.profile.ID)
 	waitForNeighbor(s.t, bNode.engine, aNode.profile.ID)
+	switch {
+	case aNode == &s.a && bNode == &s.b:
+		s.abConn = [2]transport.ConnectionID{aConnection, bConnection}
+	case aNode == &s.b && bNode == &s.c:
+		s.bcConn = [2]transport.ConnectionID{aConnection, bConnection}
+	}
 	return aConnection, bConnection
+}
+
+func waitForNeighborGone(t *testing.T, engine *Engine, id identity.NodeID) {
+	t.Helper()
+	if engine == nil {
+		return
+	}
+	waitFor(t, func() bool {
+		for _, neighbor := range engine.Neighbors() {
+			if neighbor.NodeID == id {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// disconnectAB разрывает сохранённую пару A↔B и ждёт удаления соседей.
+func (s *transitStand) disconnectAB() {
+	s.disconnectPair(s.aLink, s.bLink, s.abConn[0], s.abConn[1])
+	waitForNeighborGone(s.t, s.a.engine, s.b.profile.ID)
+	waitForNeighborGone(s.t, s.b.engine, s.a.profile.ID)
+	s.abConn = [2]transport.ConnectionID{}
+}
+
+// disconnectBC разрывает сохранённую пару B↔C и ждёт удаления соседей.
+func (s *transitStand) disconnectBC() {
+	s.disconnectPair(s.bLink, s.cLink, s.bcConn[0], s.bcConn[1])
+	waitForNeighborGone(s.t, s.b.engine, s.c.profile.ID)
+	waitForNeighborGone(s.t, s.c.engine, s.b.profile.ID)
+	s.bcConn = [2]transport.ConnectionID{}
 }
 
 // disconnectPair рвёт пару по обеим сторонам; разрыв для остановленного
@@ -359,6 +397,7 @@ func TestTransitStandDeliversAfterRestart(t *testing.T) {
 	// Перезапуск B: остановка, закрытие базы, повторное открытие того же
 	// пути и новый Engine с увеличенным настроенным бюджетом маршрута.
 	s.stopB()
+	s.disconnectAB()
 	s.b.openDB(t)
 	s.startB(8, 16)
 	s.connectPairSync(&s.a, &s.b, "a-b")
@@ -389,9 +428,10 @@ func TestTransitStandDeliversAfterRestart(t *testing.T) {
 	}
 	s.assertBHistoryEmpty()
 
-	// Повторный контакт: DATA повторяется с прежним PacketID и бюджетом,
+	// Повторный контакт: соединение рвётся по-настоящему, затем
+	// восстанавливается; DATA повторяется с прежним PacketID и бюджетом,
 	// C дедуплицирует и снова отвечает ACK, дубликата у C нет.
-	s.disconnectPair(s.bLink, s.cLink, s.nextConnection("b-c"), s.nextConnection("c-b"))
+	s.disconnectBC()
 	s.connectPairSync(&s.b, &s.c, "b-c")
 	waitFor(t, func() bool { return s.bSentDataToC(message.MessageID) >= 2 })
 	if count := s.cHistoryCount(message.MessageID); count != 1 {
@@ -451,7 +491,7 @@ func TestTransitStandReplayKeepsExpiry(t *testing.T) {
 	// Проходит время, контакт рвётся и восстанавливается: повторный DATA
 	// не продлевает срок записи.
 	s.clock.advance(5 * time.Minute)
-	s.disconnectPair(s.bLink, s.cLink, s.nextConnection("b-c"), s.nextConnection("c-b"))
+	s.disconnectBC()
 	s.connectPairSync(&s.b, &s.c, "b-c")
 	waitFor(t, func() bool { return s.bSentDataToC(message.MessageID) >= 2 })
 	page := s.queuedForC()
@@ -553,10 +593,10 @@ func TestTransitStandTransportErrorKeepsRecord(t *testing.T) {
 	}
 	s.assertADelivered(message, false)
 
-	// Радио восстановлено, контакт рвётся и восстанавливается: очередь
-	// доставляет сохранённое сообщение.
+	// Радио восстановлено, контакт рвётся по-настоящему и восстанавливается:
+	// очередь доставляет сохранённое сообщение.
 	s.bLink.sendErr = nil
-	s.disconnectPair(s.bLink, s.cLink, s.nextConnection("b-c"), s.nextConnection("c-b"))
+	s.disconnectBC()
 	s.connectPairSync(&s.b, &s.c, "b-c")
 	waitFor(t, func() bool { return s.cHistoryCount(message.MessageID) == 1 })
 	waitFor(t, func() bool { return s.aDelivered(message) })
@@ -620,4 +660,128 @@ func TestTransitStandLegacyRowNotAutoSent(t *testing.T) {
 // Вспомогательно: соседи B для ожиданий по числу идентифицированных линков.
 func (s *transitStand) bEngineNeighbors() []Neighbor {
 	return s.b.engine.Neighbors()
+}
+
+// transitProbeTransport — транспорт для проверок выгрузки: записывает
+// отправленные пакеты и может сдвигать часы очереди после первой отправки.
+type transitProbeTransport struct {
+	transport.Transport
+	clock             *transitClock
+	advanceAfterFirst bool
+	packets           []protocol.Packet
+}
+
+func (r *transitProbeTransport) Send(
+	ctx context.Context, connection transport.ConnectionID, frame []byte,
+) error {
+	packet, err := protocol.Decode(frame)
+	if err != nil {
+		return err
+	}
+	r.packets = append(r.packets, packet)
+	if r.advanceAfterFirst && len(r.packets) == 1 {
+		r.clock.advance(time.Minute)
+	}
+	return nil
+}
+
+// Истечение срока между отправками порции: после первой отправки наступает
+// граница срока второй записи — она не отправляется. Готовность перед
+// каждой отправкой повторно проверяет Repository своими часами.
+func TestTransitUnloadSkipsExpiredBetweenSends(t *testing.T) {
+	clock := newTransitClock()
+	db, err := repository.Open(filepath.Join(t.TempDir(), "probe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	queue, err := repository.NewTransitQueue(db, repository.TransitQueueOptions{
+		TTL: time.Minute, MaxMessages: 100, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, recipient := identity.NodeID{0xA1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	for i := 1; i <= 2; i++ {
+		if _, _, err := queue.EnqueueForForwarding(ctx, repository.TransitMessage{
+			OriginID: sender, DestinationID: recipient,
+			MessageID: protocol.MessageID{byte(i)}, Text: fmt.Sprintf("сообщение %d", i),
+			CreatedAtUnixMS: clock.Now().UnixMilli(),
+		}, repository.TransitMeta{
+			PacketID: protocol.PacketID{byte(i)}, HopLimit: 1, PrevNode: sender,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := &transitProbeTransport{clock: clock, advanceAfterFirst: true}
+	engine := &Engine{
+		transit: queue, transport: link,
+		routes: map[identity.NodeID]Route{
+			recipient: {NextHop: recipient, HopLimit: 2},
+		},
+		links: map[transport.ConnectionID]linkState{
+			"b-c": {id: recipient},
+		},
+	}
+	engine.unloadTo(ctx, recipient)
+
+	if ready, err := queue.ReadyForForwarding(ctx, recipient, 0, 10); err != nil || len(ready) != 0 {
+		t.Fatalf("выборка на границе срока: %+v err %v", ready, err)
+	}
+	if len(link.packets) != 1 {
+		t.Fatalf("после первой отправки срок истёк, но отправлено %d DATA", len(link.packets))
+	}
+	if link.packets[0].Data.MessageID != (protocol.MessageID{1}) {
+		t.Fatalf("отправлено не первое сообщение: %+v", link.packets[0])
+	}
+}
+
+// Курсор выгрузки: все записи уходят по страницам без повторов и пропусков.
+func TestTransitUnloadCursorAcrossPages(t *testing.T) {
+	clock := newTransitClock()
+	db, err := repository.Open(filepath.Join(t.TempDir(), "probe-pages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	queue, err := repository.NewTransitQueue(db, repository.TransitQueueOptions{
+		TTL: time.Minute, MaxMessages: 100, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, recipient := identity.NodeID{0xA1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	const total = 35
+	for i := 1; i <= total; i++ {
+		if _, _, err := queue.EnqueueForForwarding(ctx, repository.TransitMessage{
+			OriginID: sender, DestinationID: recipient,
+			MessageID: protocol.MessageID{byte(i)}, Text: fmt.Sprintf("сообщение %d", i),
+			CreatedAtUnixMS: clock.Now().UnixMilli(),
+		}, repository.TransitMeta{
+			PacketID: protocol.PacketID{byte(i)}, HopLimit: 1, PrevNode: sender,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := &transitProbeTransport{clock: clock}
+	engine := &Engine{
+		transit: queue, transport: link,
+		routes: map[identity.NodeID]Route{
+			recipient: {NextHop: recipient, HopLimit: 2},
+		},
+		links: map[transport.ConnectionID]linkState{
+			"b-c": {id: recipient},
+		},
+	}
+	engine.unloadTo(ctx, recipient)
+	if len(link.packets) != total {
+		t.Fatalf("отправлено %d из %d", len(link.packets), total)
+	}
+	for i, packet := range link.packets {
+		if packet.Data.MessageID != (protocol.MessageID{byte(i + 1)}) {
+			t.Fatalf("нарушен порядок или повтор на позиции %d: %x", i, packet.Data.MessageID)
+		}
+	}
 }
