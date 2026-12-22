@@ -980,6 +980,9 @@ final class AuroraBluezTransport implements BleTransport {
             if (message.contains('AlreadyConnected')) {
               // BlueZ держит линк: решение принимает проверка GATT ниже.
             } else if (message.contains('org.bluez.Error.InProgress')) {
+              // Поздний ответ отменённого поколения состояние сессии
+              // не меняет: актуальность попытки проверяется до записи.
+              if (!_attemptCurrent(session, attempt, device)) return;
               connectPending = true;
               session.connectIndefinite.add(device.value);
             } else {
@@ -987,7 +990,9 @@ final class AuroraBluezTransport implements BleTransport {
             }
           } on TimeoutException {
             // Ответ с тайм-аутом не отменяет Connect в BlueZ: ждём текущее
-            // подключение, а не начинаем новое.
+            // подключение, а не начинаем новое. Поздний ответ отменённого
+            // поколения состояние сессии не меняет.
+            if (!_attemptCurrent(session, attempt, device)) return;
             connectPending = true;
             session.connectIndefinite.add(device.value);
           }

@@ -715,6 +715,58 @@ void main() {
   );
 
   test(
+    'поздний timeout отменённой попытки не блокирует новое подключение',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callGates['Connect'] = Deferred();
+      await transport.start(launch);
+      await pumpUntil(() => client.called('Connect'));
+
+      // Устройство исчезает, пока ответ первого Connect ещё не доставлен.
+      client.removePeer();
+      client.emit(
+        BluezInterfacesRemoved(DBusObjectPath(fakePeerDevicePath), [
+          'org.bluez.Device1',
+        ]),
+      );
+      await settle();
+
+      // Поздний timeout старого поколения приходит после удаления: состояние
+      // сессии он менять не должен.
+      client.callGates['Connect']!.completeError(
+        TimeoutException('late Connect reply timed out'),
+      );
+      // Шлюз моделирует одну операцию: следующий Connect — новый запрос.
+      client.callGates.remove('Connect');
+      await settle();
+
+      // Устройство появляется снова по тому же пути: новое поколение
+      // подключается собственным Connect.
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.emit(
+        BluezInterfacesAdded(DBusObjectPath(fakePeerDevicePath), {
+          'org.bluez.Device1': {
+            'UUIDs': DBusArray.string(['c0e0a4f0-8d75-4f4a-a111-25a4a8f31932']),
+            'Connected': DBusBoolean(false),
+          },
+        }),
+      );
+      await pumpUntil(
+        () => events.any((event) => event.type == TransportEventType.connected),
+        'новое поколение устройства подключается без помех от старой попытки',
+      );
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(2),
+        reason: 'два поколения устройства — два независимых Connect',
+      );
+      await transport.stop();
+    },
+  );
+
+  test(
     'a discovered peer connects and reports Connected before Received',
     () async {
       await startTransport();
