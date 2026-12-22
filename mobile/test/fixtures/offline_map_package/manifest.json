@@ -1,0 +1,13 @@
+{
+  "name": "petrozavodsk-center",
+  "format": "xyz-png",
+  "bbox_wsen": [34.32, 61.775, 34.40, 61.805],
+  "crs": "EPSG:3857",
+  "scheme": "xyz",
+  "tile_size": 256,
+  "minzoom": 12,
+  "maxzoom": 16,
+  "tile_count": 299,
+  "attribution": "© OpenStreetMap contributors",
+  "license": "ODbL 1.0"
+}

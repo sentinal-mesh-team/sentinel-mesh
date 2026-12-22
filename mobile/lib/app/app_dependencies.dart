@@ -1,3 +1,4 @@
+import '../data/file_offline_map_package_loader.dart';
 import '../data/production_repositories.dart';
 import '../domain/repositories/chat_repository.dart';
 import '../domain/repositories/location_provider.dart';
@@ -41,9 +42,18 @@ final class AppDependencies {
     ChatRepository? chat,
     Future<void> Function()? disposeNetwork,
     String? localTileDirectory,
+    String? localMapPackageDirectory,
   }) {
     final selectedLocation = location ?? UnavailableLocationProvider();
     final settings = SessionSettingsRepository();
+    // Пакетный режим P1.9 задаётся отдельно и не подменяется старым
+    // режимом каталога тайлов P1.4.
+    final mapRenderer = localMapPackageDirectory != null
+        ? FlutterMapRenderer.packaged(
+            packageDirectory: localMapPackageDirectory,
+            loader: const FileOfflineMapPackageLoader(),
+          )
+        : FlutterMapRenderer(localTileDirectory: localTileDirectory);
     return AppDependencies(
       tracking: EmptyTrackingRepository(),
       location: selectedLocation,
@@ -51,7 +61,7 @@ final class AppDependencies {
       chat: chat ?? UnavailableChatRepository(),
       offlineMaps: UnavailableOfflineMapsRepository(),
       settings: settings,
-      mapRenderer: FlutterMapRenderer(localTileDirectory: localTileDirectory),
+      mapRenderer: mapRenderer,
       dispose: () async {
         final errors = <Object>[];
         // One failing step must not skip the remaining release work.

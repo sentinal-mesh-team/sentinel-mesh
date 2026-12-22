@@ -3,21 +3,46 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
-import '../../../presentation/material.dart';
 import '../../../domain/models/identity.dart';
+import '../../../domain/models/offline_map_package.dart';
+import '../../../domain/repositories/offline_map_package_loader.dart';
+import '../../../presentation/material.dart';
 import 'map_renderer.dart';
 
 /// flutter_map выполняет жесты, масштаб и маркеры. Сетевые тайлы не запрашиваются.
+///
+/// Два режима:
+/// - [FlutterMapRenderer.new] — прототип P1.4: готовый каталог тайлов
+///   `z/x/y.png` без манифеста;
+/// - [FlutterMapRenderer.packaged] — пакет P1.7: распакованный каталог с
+///   `manifest.json` и `tiles/`; загрузчик проверяет манифест, карта
+///   применяет область, диапазон масштабов и офлайн-атрибуцию.
 final class FlutterMapRenderer implements MapRenderer {
-  const FlutterMapRenderer({this.localTileDirectory});
+  const FlutterMapRenderer({this.localTileDirectory})
+    : localMapPackageDirectory = null,
+      packageLoader = null;
+
+  const FlutterMapRenderer.packaged({
+    required String packageDirectory,
+    required OfflineMapPackageLoader loader,
+  }) : localTileDirectory = null,
+       localMapPackageDirectory = packageDirectory,
+       packageLoader = loader;
 
   /// Каталог растровых тайлов прототипа `<каталог>/<z>/<x>/<y>.png`
   /// (XYZ без инверсии Y, PNG 256×256). Источник карт для MVP согласуется
   /// отдельно. `null` сохраняет режим «Карта без подложки».
   final String? localTileDirectory;
+
+  /// Корень распакованного пакета: `manifest.json` и `tiles/`.
+  final String? localMapPackageDirectory;
+
+  /// Загрузчик пакета; внедряется явно для проверок отказов и задержек.
+  final OfflineMapPackageLoader? packageLoader;
 
   /// flutter_map показывает состояние ошибки только при заданном
   /// errorImage: без него ошибочный тайл не помечается готовым к
@@ -28,6 +53,15 @@ final class FlutterMapRenderer implements MapRenderer {
 
   @override
   Widget build(BuildContext context, MapScene scene) {
+    final packageDirectory = localMapPackageDirectory;
+    if (packageDirectory != null) {
+      return _OfflinePackageScope(renderer: this, scene: scene);
+    }
+    return _buildDirect(context, scene);
+  }
+
+  /// Прототип P1.4 без манифеста.
+  Widget _buildDirect(BuildContext context, MapScene scene) {
     final colors = Theme.of(context).colorScheme;
     final selection = scene.selection;
     final ownPoint = scene.ownPoint;
@@ -131,6 +165,244 @@ final class FlutterMapRenderer implements MapRenderer {
     );
   }
 
+  /// Карта готового пакета: камера по области манифеста, масштабы и
+  /// офлайн-атрибуция из пакета.
+  Widget _buildPackageMap(
+    BuildContext context,
+    MapScene scene,
+    String packageDirectory,
+    OfflineMapPackage package,
+    MapController mapController,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    final selection = scene.selection;
+    final ownPoint = scene.ownPoint;
+    final tilesDirectory = '$packageDirectory/tiles';
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(24),
+      child: FlutterMap(
+        // Ключ зависит только от каталога пакета: обновление геопозиции
+        // меняет маркер, но не пересоздаёт карту и не сбрасывает камеру.
+        key: ValueKey('offline-package:$packageDirectory'),
+        mapController: mapController,
+        options: MapOptions(
+          initialCameraFit: CameraFit.bounds(
+            bounds: LatLngBounds(
+              LatLng(package.bounds.south, package.bounds.west),
+              LatLng(package.bounds.north, package.bounds.east),
+            ),
+            padding: const EdgeInsets.all(24),
+            maxZoom: package.maxZoom.toDouble(),
+            minZoom: package.minZoom.toDouble(),
+          ),
+          minZoom: package.minZoom.toDouble(),
+          maxZoom: package.maxZoom.toDouble(),
+          onTap: (_, point) =>
+              scene.onTap?.call(point.latitude, point.longitude),
+        ),
+        children: [
+          ColoredBox(color: colors.surfaceContainerHighest),
+          TileLayer(
+            key: ValueKey('offline-package-tiles:$packageDirectory'),
+            urlTemplate: '$tilesDirectory/{z}/{x}/{y}.png',
+            tileProvider: _CancellableFileTileProvider(),
+            errorImage: _errorTileImage,
+            tileBuilder: (context, tile, tileImage) =>
+                tileImage.loadError ? _unavailableTile(context) : tile,
+            minNativeZoom: package.minZoom,
+            maxNativeZoom: package.maxZoom,
+          ),
+          PolygonLayer(
+            polygons: [
+              if (selection != null)
+                Polygon(
+                  points: [
+                    LatLng(selection.south, selection.west),
+                    LatLng(selection.south, selection.east),
+                    LatLng(selection.north, selection.east),
+                    LatLng(selection.north, selection.west),
+                  ],
+                  color: colors.primary.withValues(alpha: .16),
+                  borderColor: colors.primary,
+                  borderStrokeWidth: 3,
+                ),
+            ],
+          ),
+          MarkerLayer(
+            markers: [
+              if (ownPoint != null)
+                Marker(
+                  point: LatLng(ownPoint.latitude, ownPoint.longitude),
+                  width: 92,
+                  height: 58,
+                  child: _marker(
+                    context,
+                    'Вы',
+                    colors.primary,
+                    Icons.my_location,
+                  ),
+                ),
+              for (final tracked in scene.participants)
+                Marker(
+                  point: LatLng(
+                    tracked.point.latitude,
+                    tracked.point.longitude,
+                  ),
+                  width: 112,
+                  height: 62,
+                  child: GestureDetector(
+                    onTap: () => scene.onParticipantTap?.call(tracked),
+                    child: _marker(
+                      context,
+                      tracked.participant.title,
+                      tracked.participant.reachability == Reachability.stale
+                          ? colors.outline
+                          : colors.tertiary,
+                      Icons.person_pin_circle,
+                    ),
+                  ),
+                ),
+              if (scene.firstCorner case (final latitude, final longitude))
+                Marker(
+                  point: LatLng(latitude, longitude),
+                  width: 34,
+                  height: 34,
+                  child: Icon(Icons.adjust, color: colors.primary, size: 30),
+                ),
+            ],
+          ),
+          const Positioned(
+            left: 12,
+            bottom: 12,
+            child: _MapBadge(covered: true),
+          ),
+          Positioned(
+            right: 12,
+            bottom: 12,
+            child: _MapAttribution(package: package),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Карта без подложки: маркеры, выделение и нажатия сохраняются,
+  /// причина отказа видна понятным текстом.
+  Widget _buildEmptyMap(
+    BuildContext context,
+    MapScene scene, {
+    required String statusText,
+    String? errorText,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    final selection = scene.selection;
+    final ownPoint = scene.ownPoint;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(24),
+      child: FlutterMap(
+        key: const ValueKey('offline-package-empty'),
+        options: MapOptions(
+          initialCenter: LatLng(
+            ownPoint?.latitude ?? 0,
+            ownPoint?.longitude ?? 0,
+          ),
+          initialZoom: ownPoint == null ? 2 : 13.5,
+          minZoom: 1,
+          maxZoom: 17,
+          onTap: (_, point) =>
+              scene.onTap?.call(point.latitude, point.longitude),
+        ),
+        children: [
+          ColoredBox(color: colors.surfaceContainerHighest),
+          PolygonLayer(
+            polygons: [
+              if (selection != null)
+                Polygon(
+                  points: [
+                    LatLng(selection.south, selection.west),
+                    LatLng(selection.south, selection.east),
+                    LatLng(selection.north, selection.east),
+                    LatLng(selection.north, selection.west),
+                  ],
+                  color: colors.primary.withValues(alpha: .16),
+                  borderColor: colors.primary,
+                  borderStrokeWidth: 3,
+                ),
+            ],
+          ),
+          MarkerLayer(
+            markers: [
+              if (ownPoint != null)
+                Marker(
+                  point: LatLng(ownPoint.latitude, ownPoint.longitude),
+                  width: 92,
+                  height: 58,
+                  child: _marker(
+                    context,
+                    'Вы',
+                    colors.primary,
+                    Icons.my_location,
+                  ),
+                ),
+              for (final tracked in scene.participants)
+                Marker(
+                  point: LatLng(
+                    tracked.point.latitude,
+                    tracked.point.longitude,
+                  ),
+                  width: 112,
+                  height: 62,
+                  child: GestureDetector(
+                    onTap: () => scene.onParticipantTap?.call(tracked),
+                    child: _marker(
+                      context,
+                      tracked.participant.title,
+                      tracked.participant.reachability == Reachability.stale
+                          ? colors.outline
+                          : colors.tertiary,
+                      Icons.person_pin_circle,
+                    ),
+                  ),
+                ),
+              if (scene.firstCorner case (final latitude, final longitude))
+                Marker(
+                  point: LatLng(latitude, longitude),
+                  width: 34,
+                  height: 34,
+                  child: Icon(Icons.adjust, color: colors.primary, size: 30),
+                ),
+            ],
+          ),
+          if (errorText != null)
+            Positioned(
+              top: 12,
+              left: 12,
+              right: 12,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colors.errorContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(9),
+                    child: Text(
+                      errorText,
+                      softWrap: true,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: colors.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Positioned(left: 12, bottom: 12, child: _MapBadge(text: statusText)),
+        ],
+      ),
+    );
+  }
+
   Widget _unavailableTile(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return IgnorePointer(
@@ -180,10 +452,142 @@ final class FlutterMapRenderer implements MapRenderer {
   );
 }
 
+/// Владеет асинхронным состоянием открытия пакета: чтение выполняется один
+/// раз на каталог (не из каждого `build`), при смене каталога поздний
+/// результат прежней загрузки отбрасывается, ошибки файловой системы и JSON
+/// не выходят необработанными.
+final class _OfflinePackageScope extends StatefulWidget {
+  const _OfflinePackageScope({required this.renderer, required this.scene});
+
+  final FlutterMapRenderer renderer;
+  final MapScene scene;
+
+  @override
+  State<_OfflinePackageScope> createState() => _OfflinePackageScopeState();
+}
+
+final class _OfflinePackageScopeState extends State<_OfflinePackageScope> {
+  final MapController _mapController = MapController();
+
+  OfflineMapPackage? _package;
+  OfflineMapPackageFailure? _failure;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _open(widget.renderer.localMapPackageDirectory!);
+  }
+
+  @override
+  void didUpdateWidget(_OfflinePackageScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.renderer.localMapPackageDirectory !=
+        oldWidget.renderer.localMapPackageDirectory) {
+      _open(widget.renderer.localMapPackageDirectory!);
+    }
+  }
+
+  void _open(String directory) {
+    setState(() {
+      _loading = true;
+      _package = null;
+      _failure = null;
+    });
+    widget.renderer.packageLoader!
+        .load(directory)
+        .then(
+          (package) {
+            // Поздний результат прежнего каталога не применяется.
+            if (!mounted ||
+                directory != widget.renderer.localMapPackageDirectory) {
+              return;
+            }
+            setState(() {
+              _package = package;
+              _loading = false;
+            });
+          },
+          onError: (Object error) {
+            final failure = error is OfflineMapPackageFailure
+                ? error
+                : const OfflineMapPackageFailure(
+                    OfflineMapPackageFailureKind.manifestCorrupted,
+                    'Не удалось открыть пакет карты.',
+                  );
+            // Поздняя ошибка прежнего каталога не применяется.
+            if (!mounted ||
+                directory != widget.renderer.localMapPackageDirectory) {
+              return;
+            }
+            setState(() {
+              _failure = failure;
+              _loading = false;
+            });
+          },
+        );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final package = _package;
+    if (package != null) {
+      return widget.renderer._buildPackageMap(
+        context,
+        widget.scene,
+        widget.renderer.localMapPackageDirectory!,
+        package,
+        _mapController,
+      );
+    }
+    if (_loading) {
+      // Заглушка без FlutterMap: начальная камера готовой карты применится
+      // при первой раскладке карты, а не в момент индикатора загрузки.
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(24),
+        child: ColoredBox(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          child: const Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 10),
+                Text('Открываем пакет карты…'),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    final failure = _failure;
+    if (failure != null) {
+      return widget.renderer._buildEmptyMap(
+        context,
+        widget.scene,
+        statusText: 'Карта без подложки',
+        errorText: failure.message,
+      );
+    }
+    return widget.renderer._buildEmptyMap(
+      context,
+      widget.scene,
+      statusText: 'Карта без подложки',
+    );
+  }
+}
+
 class _MapBadge extends StatelessWidget {
-  const _MapBadge({required this.covered});
+  const _MapBadge({this.covered = true, this.text});
 
   final bool covered;
+
+  /// Переопределяет текст статуса, например причина отказа пакета.
+  final String? text;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -193,9 +597,54 @@ class _MapBadge extends StatelessWidget {
     ),
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      child: Text(covered ? 'Локальная подложка' : 'Карта без подложки'),
+      child: Text(
+        text ?? (covered ? 'Локальная подложка' : 'Карта без подложки'),
+      ),
     ),
   );
+}
+
+/// Постоянная офлайн-атрибуция возле карты: длинный текст переносится,
+/// лицензия видна текстом без сети.
+class _MapAttribution extends StatelessWidget {
+  const _MapAttribution({required this.package});
+
+  final OfflineMapPackage package;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 280),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: .92),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                package.attribution,
+                softWrap: true,
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+              Text(
+                package.license,
+                softWrap: true,
+                style: Theme.of(
+                  context,
+                ).textTheme.labelSmall?.copyWith(color: colors.outline),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Файловый провайдер с поддержкой отмены flutter_map: при удалении тайла
