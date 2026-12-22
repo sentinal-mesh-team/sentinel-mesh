@@ -14,6 +14,7 @@ import 'network_diagnostics.dart';
 
 const _adapterInterface = 'org.bluez.Adapter1';
 const _deviceInterface = 'org.bluez.Device1';
+const _gattServiceInterface = 'org.bluez.GattService1';
 const _characteristicInterface = 'org.bluez.GattCharacteristic1';
 const _gattManagerInterface = 'org.bluez.GattManager1';
 const _advertisingManagerInterface = 'org.bluez.LEAdvertisingManager1';
@@ -21,6 +22,15 @@ const _advertisingManagerInterface = 'org.bluez.LEAdvertisingManager1';
 /// Common budget of one full packet send; it covers all fragments instead of
 /// restarting for each D-Bus call.
 const sendBudget = Duration(seconds: 8);
+
+/// Непродлеваемый срок ожидания готового GATT соседа внутри одной попытки
+/// подключения: снимки BlueZ опрашиваются каждые 250 мс, но сам срок не
+/// продлевается ни снимками, ни сигналами.
+const gattWaitBudget = Duration(seconds: 10);
+
+/// Срок одного снимка ObjectManager: зависший запрос не может остановить
+/// попытку подключения дольше этого времени.
+const snapshotBudget = Duration(seconds: 5);
 
 /// Reports a failed lifecycle cleanup or a start whose cleanup already
 /// reported problems. [cause] keeps the primary reason and [cleanupErrors]
@@ -72,11 +82,15 @@ final class _Link {
 
 /// Mutable state of one transport launch; [AuroraBluezTransport._session]
 /// holds the current generation and every async boundary compares against it.
-/// The peer was connected but its GATT database did not expose the Mesh
-/// service/characteristic within the bounded wait: a bounded retry is
-/// scheduled instead of failing the whole local Mesh.
+/// Сосед не предъявил готовый GATT (подключённое устройство, наш сервис и
+/// характеристика с write/notify) за ограниченный срок попытки: планируется
+/// ограниченный повтор вместо отказа всего локального Mesh.
 final class _PeerServicesUnavailable implements Exception {
-  _PeerServicesUnavailable(this.device, {required this.servicesResolved});
+  _PeerServicesUnavailable(
+    this.device, {
+    required this.servicesResolved,
+    this.connectPending = false,
+  });
 
   final DBusObjectPath device;
 
@@ -84,10 +98,21 @@ final class _PeerServicesUnavailable implements Exception {
   /// characteristic was still absent from its object tree.
   final bool servicesResolved;
 
+  /// True, когда BlueZ всё ещё держит незавершённый Connect (ответ превысил
+  /// срок или вернул InProgress): попытка закончилась без новых запросов,
+  /// повтор восстанавливается только через свежий снимок.
+  final bool connectPending;
+
   @override
-  String toString() => servicesResolved
-      ? 'GATT сервис соседа не найден после ServicesResolved (${device.value})'
-      : 'GATT сервис соседа не найден (${device.value})';
+  String toString() {
+    if (connectPending) {
+      return 'Подключение соседа не завершилось готовым GATT за срок '
+          'ожидания (${device.value})';
+    }
+    return servicesResolved
+        ? 'GATT сервис соседа не найден после ServicesResolved (${device.value})'
+        : 'GATT сервис соседа не найден (${device.value})';
+  }
 }
 
 final class _Session {
@@ -105,6 +130,13 @@ final class _Session {
   final centralRetries = <String, int>{};
   Timer? centralRetryTimer;
   Timer? centralRetryGateTimer;
+
+  /// Устройства с ещё не сработавшим шлюзом повтора: единая проверка по
+  /// сигналу не запускает вторую попытку поверх запланированной.
+  final centralRetryPending = <String>{};
+
+  /// Устройство, чей повтор занимает единственный слот таймера повтора.
+  String? centralRetryTimerDevice;
 
   /// Last device properties seen for a central attempt path (kept bounded:
   /// one entry per in-flight/retry device).
@@ -127,6 +159,13 @@ final class _Session {
   bool tornDown = false;
   StreamSubscription<BluezSignal>? signals;
   Future<void>? teardownFuture;
+
+  final Completer<void> _aborted = Completer<void>();
+
+  /// Завершается при разборке сессии: отменяемые ожидания попыток (пауза
+  /// опроса, ограниченный снимок) заканчиваются вместе с ней, а не ждут
+  /// внешнего события после STOP.
+  Future<void> get aborted => _aborted.future;
   final List<Object> cleanupErrors = <Object>[];
   final List<_Link> links = <_Link>[];
 
@@ -174,6 +213,11 @@ final class AuroraBluezTransport implements BleTransport {
   /// Whether power probing is prohibited. Exposed for regression tests on
   /// the concrete class.
   bool get probeProhibited => !_probeAllowed;
+
+  /// Запланирован ли шлюз ограниченного повтора попытки. Тесты ожидают
+  /// именно его: у транспорта есть краткоживущие сроки ограниченных снимков,
+  /// которые шлюзом повтора не являются.
+  bool get centralRetryGatePending => _session?.centralRetryTimer != null;
 
   @override
   List<String> get diagnostics => List.unmodifiable(_diagnostics);
@@ -531,6 +575,9 @@ final class AuroraBluezTransport implements BleTransport {
 
   Future<void> _doTeardown(_Session session) async {
     session.tornDown = true;
+    // Отменяемые ожидания попыток заканчиваются сразу: поздние ответы не
+    // должны оживать после разборки.
+    session._aborted.complete();
     final client = session.client;
     final signals = session.signals;
     session.signals = null;
@@ -549,7 +596,9 @@ final class AuroraBluezTransport implements BleTransport {
     // Pending bounded retries must not fire after the teardown.
     session.centralRetryTimer?.cancel();
     session.centralRetryTimer = null;
+    session.centralRetryTimerDevice = null;
     session.centralRetries.clear();
+    session.centralRetryPending.clear();
     session.lastDeviceProperties.clear();
     if (session.pendingRemote.isNotEmpty) {
       // A late success of an already sent call must still be released below.
@@ -641,6 +690,12 @@ final class AuroraBluezTransport implements BleTransport {
           path,
           interfacesAndProperties[_deviceInterface],
         );
+        // Появление GATT-объекта соседа может достроить цепочку
+        // принадлежности после позднего разрешения сервисов: единая
+        // проверка восстанавливает подписку без нового Connect.
+        if (interfacesAndProperties.containsKey(_characteristicInterface)) {
+          _peerGattAppeared(session, path);
+        }
       case BluezInterfacesRemoved(:final path, :final interfaces):
         if (interfaces.contains(_deviceInterface)) {
           _centralAttemptCancelled(session, path);
@@ -673,6 +728,11 @@ final class AuroraBluezTransport implements BleTransport {
           }
           if (changedProperties.containsKey('UUIDs')) {
             _considerDevice(session, path, changedProperties);
+          } else if ((connected?.asBoolean() ?? false) ||
+              changedProperties.containsKey('ServicesResolved')) {
+            // BlueZ сам подключил устройство или разрешил сервисы после
+            // разрыва: единая проверка готового GATT без нового Connect.
+            _unifiedDeviceCheck(session, path);
           }
         } else if (interface == _characteristicInterface) {
           _centralValue(session, path, changedProperties);
@@ -766,6 +826,30 @@ final class AuroraBluezTransport implements BleTransport {
     );
   }
 
+  /// Единая проверка по сигналу об изменении состояния устройства
+  /// (Connected, ServicesResolved) или появлении его GATT-объекта. Без
+  /// активной попытки, живого central-линка и шлюза повтора сохранённые
+  /// свойства устройства запускают новую попытку, которая перед любым
+  /// Connect сверяет готовность GATT по свежему снимку.
+  void _unifiedDeviceCheck(_Session session, DBusObjectPath device) {
+    if (session.centralRetryPending.contains(device.value)) return;
+    final properties = session.lastDeviceProperties[device.value];
+    if (properties == null) return;
+    _considerDevice(session, device, properties);
+  }
+
+  /// Выводит путь устройства из пути появившейся характеристики соседа
+  /// (…/dev_XX/serviceYYYY/charZZZZ) и запускает единую проверку.
+  void _peerGattAppeared(_Session session, DBusObjectPath characteristic) {
+    final value = characteristic.value;
+    final serviceCut = value.lastIndexOf('/');
+    final deviceCut = serviceCut <= 0
+        ? -1
+        : value.lastIndexOf('/', serviceCut - 1);
+    if (deviceCut <= 0) return;
+    _unifiedDeviceCheck(session, DBusObjectPath(value.substring(0, deviceCut)));
+  }
+
   /// A central attempt finished while the peer GATT service/characteristic
   /// was not fully resolved. BlueZ keeps discovering: the characteristic may
   /// appear shortly afterwards, so a bounded retry is scheduled instead of
@@ -788,8 +872,19 @@ final class AuroraBluezTransport implements BleTransport {
       return;
     }
     session.centralRetries[device.value] = retries + 1;
+    // Освобождаем слот таймера за предыдущим устройством, чтобы его шлюз
+    // не блокировал единую проверку по сигналу для других устройств.
+    final previous = session.centralRetryTimerDevice;
+    if (previous != null && previous != device.value) {
+      session.centralRetryPending.remove(previous);
+    }
     session.centralRetryTimer?.cancel();
+    session.centralRetryTimerDevice = device.value;
+    session.centralRetryPending.add(device.value);
     session.centralRetryTimer = _clock.timer(const Duration(seconds: 3), () {
+      session.centralRetryTimer = null;
+      session.centralRetryPending.remove(device.value);
+      session.centralRetryTimerDevice = null;
       if (!_isCurrent(session)) return;
       final properties = session.lastDeviceProperties[device.value];
       if (properties == null) return;
@@ -807,9 +902,13 @@ final class AuroraBluezTransport implements BleTransport {
     final key = path.value;
     if (session.centralRetries.containsKey(key)) {
       session.centralRetries.remove(key);
+    }
+    if (session.centralRetryTimerDevice == key) {
       session.centralRetryTimer?.cancel();
       session.centralRetryTimer = null;
+      session.centralRetryTimerDevice = null;
     }
+    session.centralRetryPending.remove(key);
   }
 
   _Link? _liveCentralLink(_Session session) {
@@ -826,62 +925,105 @@ final class AuroraBluezTransport implements BleTransport {
     return null;
   }
 
+  /// Одна попытка подключения central-линка. Перед любым новым Connect
+  /// сверяется свежий снимок BlueZ: готовый GATT (сервис и характеристика
+  /// Mesh при подключённом устройстве) восстанавливает собственную подписку
+  /// без нового запроса — повторный Connect к уже подключённому устройству
+  /// давал тайм-ауты, InProgress и profile-unavailable в журнале 1.3.0-1.
+  /// Ответ Connect с AlreadyConnected уходит в проверку GATT, тайм-аут и
+  /// InProgress — в ограниченное ожидание текущего подключения без нового
+  /// запроса поверх него. Подписка подтверждается только собственным
+  /// успешным StartNotify; линк открывается после повторной сверки сессии,
+  /// попытки и GATT.
   Future<void> _connectCentral(
     _Session session,
     DBusObjectPath device,
     int attempt,
   ) async {
-    var connectCompleted = false;
+    // Собственная подписка этой попытки: только её успешный ответ открывает
+    // линк; чужое Notifying=true доказательством не служит.
+    var subscribed = false;
     try {
-      try {
-        await session.client.callMethod(
-          device,
-          _deviceInterface,
-          'Connect',
-          [],
-        );
-      } on DBusMethodResponseException catch (error) {
-        if (!error.toString().contains('AlreadyConnected')) rethrow;
-      }
-      connectCompleted = true;
+      final initial = await _boundedSnapshot(session);
       if (!_attemptCurrent(session, attempt, device)) return;
       _checkCurrent(session);
-      DBusObjectPath? characteristic;
+      var characteristic = _ownedPeerCharacteristic(initial, device);
+      var connectPending = false;
       var peerResolved = false;
-      final deadline = _clock.now().add(const Duration(seconds: 10));
-      while (_attemptCurrent(session, attempt, device) &&
+      if (characteristic == null) {
+        final connected =
+            initial[device]?[_deviceInterface]?['Connected']?.asBoolean() ??
+            false;
+        if (!connected) {
+          // Ровно один Connect на попытку: уже подключённое устройство
+          // повторным запросом не дёргается.
+          try {
+            await session.client.callMethod(
+              device,
+              _deviceInterface,
+              'Connect',
+              [],
+            );
+          } on DBusMethodResponseException catch (error) {
+            final message = error.toString();
+            if (message.contains('AlreadyConnected')) {
+              // BlueZ держит линк: решение принимает проверка GATT ниже.
+            } else if (message.contains('org.bluez.Error.InProgress')) {
+              connectPending = true;
+            } else {
+              rethrow;
+            }
+          } on TimeoutException {
+            // Ответ с тайм-аутом не отменяет Connect в BlueZ: ждём текущее
+            // подключение, а не начинаем новое.
+            connectPending = true;
+          }
+          if (!_attemptCurrent(session, attempt, device)) return;
+          _checkCurrent(session);
+        }
+      }
+      // Ограниченное ожидание готового GATT: опрос 250 мс, срок 10 секунд.
+      final deadline = _clock.now().add(gattWaitBudget);
+      while (characteristic == null &&
+          _attemptCurrent(session, attempt, device) &&
           _clock.now().isBefore(deadline)) {
-        final objects = await session.client.getManagedObjects();
+        final objects = await _boundedSnapshot(session);
         if (!_attemptCurrent(session, attempt, device)) return;
         _checkCurrent(session);
-        characteristic = _findPeerCharacteristic(session, device, objects);
+        characteristic = _ownedPeerCharacteristic(objects, device);
         if (characteristic != null) break;
-        // Explicit ServicesResolved observation: after the peer finished
-        // resolving, longer polling cannot reveal the characteristic. The
-        // bounded retry below re-checks the object tree instead.
-        final resolved =
-            objects[device]?[_deviceInterface]?['ServicesResolved']
-                ?.asBoolean() ??
-            false;
-        if (resolved && !peerResolved) {
-          peerResolved = true;
-          _logStage(
-            'central.services.resolved',
-            link: device.value,
-            error: 'mesh characteristic not found yet',
-          );
-          break;
+        if (!connectPending) {
+          // Explicit ServicesResolved observation: after the peer finished
+          // resolving, longer polling cannot reveal the characteristic. The
+          // bounded retry below re-checks the object tree instead.
+          final resolved =
+              objects[device]?[_deviceInterface]?['ServicesResolved']
+                  ?.asBoolean() ??
+              false;
+          if (resolved) {
+            peerResolved = true;
+            _logStage(
+              'central.services.resolved',
+              link: device.value,
+              error: 'mesh characteristic not found yet',
+            );
+            break;
+          }
         }
-        await _wait(const Duration(milliseconds: 250));
+        await _wait(session, const Duration(milliseconds: 250));
         if (!_attemptCurrent(session, attempt, device)) return;
         _checkCurrent(session);
       }
       if (!_attemptCurrent(session, attempt, device) ||
           characteristic == null) {
-        // Bounded: an unresolved peer may still finish resolving; a resolved
-        // peer without the characteristic is retried a bounded number of
-        // times in case its object tree lagged behind the property.
-        throw _PeerServicesUnavailable(device, servicesResolved: peerResolved);
+        // Bounded: an unresolved peer may still finish resolving, and a
+        // pending BlueZ connect may still complete; the bounded retry
+        // recovers through a fresh snapshot without new requests on top.
+        throw _PeerServicesUnavailable(
+          device,
+          servicesResolved: peerResolved,
+          connectPending: connectPending,
+        );
       }
       _logStage('central.characteristic.found', link: characteristic.value);
       try {
@@ -900,12 +1042,23 @@ final class AuroraBluezTransport implements BleTransport {
         );
         rethrow;
       }
+      subscribed = true;
       if (!_attemptCurrent(session, attempt, device)) {
         // The peer vanished during the attempt: its late reply must not
         // publish a Connected for a connection that no longer exists.
         return;
       }
       _checkCurrent(session);
+      // После успешного ответа сверяем актуальность GATT: дерево соседа могло
+      // измениться, пока StartNotify был в полёте.
+      final fresh = await _boundedSnapshot(session);
+      if (!_attemptCurrent(session, attempt, device)) return;
+      _checkCurrent(session);
+      final confirmed = _ownedPeerCharacteristic(fresh, device);
+      if (confirmed == null) {
+        throw _PeerServicesUnavailable(device, servicesResolved: true);
+      }
+      characteristic = confirmed;
       // An incoming write may already have opened this physical link while
       // StartNotify was pending. Keep its identity and partially read packet.
       final existing = _liveLinkByPath(session, device.value);
@@ -927,7 +1080,9 @@ final class AuroraBluezTransport implements BleTransport {
       return;
     } on _PeerServicesUnavailable catch (error) {
       _logStage(
-        'central.services-unresolved',
+        error.connectPending
+            ? 'central.gatt.pending'
+            : 'central.services-unresolved',
         link: device.value,
         error: error,
       );
@@ -941,16 +1096,14 @@ final class AuroraBluezTransport implements BleTransport {
         link: device.value,
         error: error,
       );
-      // A reply timeout does not cancel BlueZ's Connect: the next call may
-      // report InProgress before that same connection eventually settles.
-      // Reuse the bounded retry policy, but never revive a stopped attempt
-      // or retry a later StartNotify failure as though Connect had failed.
-      final transientConnectFailure =
+      // Возобновляется только временная неудача до собственной подписки:
+      // отказ прав, чужой профиль или пропавший GATT повтором не лечится.
+      final transient =
           error is TimeoutException ||
           (error is DBusMethodResponseException &&
               error.toString().contains('org.bluez.Error.InProgress'));
-      if (!connectCompleted &&
-          transientConnectFailure &&
+      if (!subscribed &&
+          transient &&
           _attemptCurrent(session, attempt, device)) {
         _scheduleCentralRetry(session, device, error);
       }
@@ -958,29 +1111,92 @@ final class AuroraBluezTransport implements BleTransport {
     }
   }
 
-  DBusObjectPath? _findPeerCharacteristic(
-    _Session session,
-    DBusObjectPath device,
+  /// Проверка принадлежности GATT по снимку: устройство подключено, под его
+  /// путём опубликован сервис Sentinel Mesh, а под сервисом — характеристика
+  /// пакета с возможностями write и notify. Одного UUID под похожим путём
+  /// недостаточно. Возвращает путь характеристики или null.
+  DBusObjectPath? _ownedPeerCharacteristic(
     BluezObjects objects,
+    DBusObjectPath device,
   ) {
+    final deviceProperties = objects[device]?[_deviceInterface];
+    if (deviceProperties == null) return null;
+    if (deviceProperties['Connected']?.asBoolean() != true) return null;
+    final devicePrefix = '${device.value}/';
     for (final entry in objects.entries) {
-      if (entry.key.value.startsWith('${device.value}/') &&
-          entry.value[_characteristicInterface]?['UUID']
-                  ?.asString()
-                  .toLowerCase() ==
-              meshPacketUuid) {
-        return entry.key;
+      final path = entry.key.value;
+      if (!path.startsWith(devicePrefix)) continue;
+      final relative = path.substring(devicePrefix.length);
+      final serviceCut = relative.lastIndexOf('/');
+      if (serviceCut <= 0) continue;
+      final characteristic = entry.value[_characteristicInterface];
+      if (characteristic == null) continue;
+      if (characteristic['UUID']?.asString().toLowerCase() != meshPacketUuid) {
+        continue;
       }
+      final flags =
+          characteristic['Flags']?.asStringArray() ?? const <String>[];
+      if (!flags.contains('write') || !flags.contains('notify')) continue;
+      final service =
+          objects[DBusObjectPath(
+            '${device.value}/${relative.substring(0, serviceCut)}',
+          )]?[_gattServiceInterface];
+      if (service == null) continue;
+      if (service['UUID']?.asString().toLowerCase() != meshServiceUuid) {
+        continue;
+      }
+      return entry.key;
     }
     return null;
   }
 
-  /// Controlled wait: FakeClock in tests fires it via elapse, the system
-  /// clock uses real timers. Waiting is a resolvable timeout, not an abort.
-  Future<void> _wait(Duration duration) {
+  /// Управляемое ожидание: FakeClock в тестах проходит его через elapse,
+  /// системное время использует реальные таймеры. Разборка сессии завершает
+  /// ожидание отменой — попытка не висит после STOP.
+  Future<void> _wait(_Session session, Duration duration) {
     final completer = Completer<void>();
-    _clock.timer(duration, completer.complete);
+    final timer = _clock.timer(duration, () {
+      if (!completer.isCompleted) completer.complete();
+    });
+    unawaited(
+      session.aborted.then((_) {
+        timer.cancel();
+        if (!completer.isCompleted) {
+          completer.completeError(const _TransportAborted());
+        }
+      }),
+    );
     return completer.future;
+  }
+
+  /// Один ограниченный снимок ObjectManager: зависший запрос завершается по
+  /// сроку [snapshotBudget], а разборка сессии завершает ожидание отменой.
+  /// Поздний результат снимка, оставшегося за сроком, на попытку не влияет.
+  Future<BluezObjects> _boundedSnapshot(_Session session) {
+    final work = session.client.getManagedObjects();
+    final expiry = Completer<void>();
+    final timer = _clock.timer(snapshotBudget, () {
+      if (!expiry.isCompleted) expiry.complete();
+    });
+    // Поздний результат зависшего снимка не влияет на завершённую попытку.
+    unawaited(
+      work
+          .then<void>((_) {}, onError: (Object _) {})
+          .whenComplete(timer.cancel),
+    );
+    unawaited(expiry.future.whenComplete(timer.cancel));
+    return Future.any<BluezObjects>([
+      work,
+      expiry.future.then<BluezObjects>((_) {
+        throw TimeoutException(
+          'Снимок BlueZ не завершился за срок',
+          snapshotBudget,
+        );
+      }),
+      session.aborted.then<BluezObjects>((_) {
+        throw const _TransportAborted();
+      }),
+    ]);
   }
 
   /// Opens a fresh physical link for [path], retiring any earlier link that
