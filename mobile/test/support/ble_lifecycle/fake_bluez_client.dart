@@ -8,6 +8,7 @@ import 'fake_transport.dart';
 
 const fakeAdapterPath = '/org/bluez/hci0';
 const fakePeerDevicePath = '/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF';
+const fakePeerServicePath = '$fakePeerDevicePath/service0020';
 const fakePeerCharacteristicPath = '$fakePeerDevicePath/service0020/char0021';
 
 /// D-Bus stand-in for transport tests: managed objects, recorded method
@@ -86,6 +87,19 @@ final class FakeBluezClient implements BluezClient {
     if (gate != null) await gate.future;
     final error = callErrors.remove(method);
     if (error != null) throw error;
+    // Моделирует эффекты BlueZ, на которые опирается транспорт: завершённый
+    // Connect оставляет устройство подключённым, принятый StartNotify
+    // оставляет характеристику уведомляющей.
+    if (method == 'Connect' &&
+        objects[path]?.containsKey(_deviceInterface) == true) {
+      objects[path]?[_deviceInterface]?['Connected'] = DBusBoolean(true);
+    }
+    if (method == 'StartNotify' &&
+        objects[path]?.containsKey(_characteristicInterface) == true) {
+      objects[path]?[_characteristicInterface]?['Notifying'] = DBusBoolean(
+        true,
+      );
+    }
   }
 
   @override
@@ -167,11 +181,44 @@ final class FakeBluezClient implements BluezClient {
   }
 
   void addPeerCharacteristic() {
-    objects[DBusObjectPath(fakePeerCharacteristicPath)] = {
-      'org.bluez.GattCharacteristic1': {
-        'UUID': DBusString('c0e0a4f1-8d75-4f4a-a111-25a4a8f31932'),
+    // Полная цепочка принадлежности: сервис Sentinel Mesh под устройством и
+    // характеристика пакета под сервисом, с возможностями write и notify и
+    // собственным состоянием подписки.
+    objects[DBusObjectPath(fakePeerServicePath)] = {
+      'org.bluez.GattService1': {
+        'UUID': DBusString(meshServiceUuid),
+        'Primary': DBusBoolean(true),
       },
     };
+    objects[DBusObjectPath(fakePeerCharacteristicPath)] = {
+      'org.bluez.GattCharacteristic1': {
+        'UUID': DBusString(meshPacketUuid),
+        'Flags': DBusArray.string(['write', 'notify']),
+        'Notifying': DBusBoolean(false),
+      },
+    };
+  }
+
+  /// Помечает характеристику уведомляющей без вызова StartNotify транспорта:
+  /// чужая подписка не может подтвердить собственную.
+  void markPeerNotifying() {
+    objects[DBusObjectPath(
+      fakePeerCharacteristicPath,
+    )]?[_characteristicInterface]?['Notifying'] = DBusBoolean(
+      true,
+    );
+  }
+
+  /// Переводит устройство в подключённое состояние без вызова Connect
+  /// транспорта — так BlueZ завершает собственное подключение после разрыва.
+  void completePeerConnection({bool servicesResolved = true}) {
+    final device =
+        objects[DBusObjectPath(fakePeerDevicePath)]?[_deviceInterface];
+    if (device == null) return;
+    device['Connected'] = DBusBoolean(true);
+    if (servicesResolved) {
+      device['ServicesResolved'] = DBusBoolean(true);
+    }
   }
 
   void removePeer() {
@@ -191,3 +238,4 @@ final class FakeBluezClient implements BluezClient {
 }
 
 const _deviceInterface = 'org.bluez.Device1';
+const _characteristicInterface = 'org.bluez.GattCharacteristic1';
