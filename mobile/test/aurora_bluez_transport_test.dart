@@ -128,30 +128,54 @@ void main() {
     },
   );
 
-  test('Connect timeout retries without a new discovery signal', () async {
-    client.addPeerDevice();
-    client.addPeerCharacteristic();
-    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
-    await transport.start(launch);
-    await settle();
-    expect(events, isEmpty);
-    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+  test(
+    'после тайм-аута Connect запрос не возобновляется, восстановление через проверку GATT',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callErrors['Connect'] = TimeoutException(
+        'Connect reply timed out',
+      );
+      await transport.start(launch);
+      await settle();
+      expect(events, isEmpty);
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+      );
 
-    // Попытка исчерпывает ограниченное ожидание готового GATT, после шлюза
-    // повтора новый Connect уже успешен: BlueZ не считал устройство
-    // отключённым, и повторный запрос проходит.
-    clock.elapse(const Duration(seconds: 10));
-    await pumpUntil(
-      () => transport.centralRetryGatePending,
-      'после исчерпания ожидания запланирован шлюз повтора',
-    );
-    clock.elapse(const Duration(seconds: 3));
-    await pumpUntil(
-      () => events.any((event) => event.type == TransportEventType.connected),
-    );
-    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(2));
-    await transport.stop();
-  });
+      // Попытка исчерпывает ограниченное ожидание готового GATT, шлюз запускает
+      // следующую попытку: завершение первого Connect не подтверждено, поэтому
+      // второй запрос не посылается вовсе.
+      clock.elapse(const Duration(seconds: 10));
+      await pumpUntil(
+        () => transport.centralRetryGatePending,
+        'после исчерпания ожидания запланирован шлюз повтора',
+      );
+      clock.elapse(const Duration(seconds: 3));
+      await settle();
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+        reason: 'неопределённый Connect не возобновляется новым запросом',
+      );
+
+      // BlueZ завершает текущее подключение: попытка восстанавливает подписку
+      // через проверку GATT, по-прежнему без второго Connect.
+      client.completePeerConnection();
+      await runUntilConnected();
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+      );
+      expect(
+        client.called('StartNotify'),
+        isTrue,
+        reason: 'восстановление подписывается собственным StartNotify',
+      );
+      await transport.stop();
+    },
+  );
 
   test('STOP cancels the retry after a Connect timeout', () async {
     client.addPeerDevice();
@@ -171,39 +195,75 @@ void main() {
     );
   });
 
-  test('Connect timeout and InProgress share a finite retry limit', () async {
-    client.addPeerDevice();
-    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
-    await transport.start(launch);
-    await settle();
-
-    // Одна попытка: 10 секунд ограниченного ожидания готового GATT плюс
-    // 3 секунды шлюза повтора перед следующей попыткой.
-    Future<void> runOutAttempt() async {
-      clock.elapse(const Duration(seconds: 10));
-      await pumpUntil(
-        () => transport.centralRetryGatePending,
-        'после исчерпания ожидания запланирован шлюз повтора',
+  test(
+    'истечение срока не возобновляет неопределённый Connect, лимит конечен',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callErrors['Connect'] = TimeoutException(
+        'Connect reply timed out',
       );
-      clock.elapse(const Duration(seconds: 3));
+      await transport.start(launch);
       await settle();
-    }
 
-    client.callErrors['Connect'] = DBusMethodResponseException(
-      DBusMethodErrorResponse('org.bluez.Error.InProgress', []),
-    );
-    await runOutAttempt();
-    client.callErrors['Connect'] = DBusMethodResponseException(
-      DBusMethodErrorResponse('org.bluez.Error.InProgress', []),
-    );
-    await runOutAttempt();
-    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(3));
-    clock.elapse(const Duration(seconds: 30));
-    await settle();
-    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(3));
-    expect(events, isEmpty);
-    await transport.stop();
-  });
+      // Одна попытка: 10 секунд ограниченного ожидания готового GATT плюс
+      // 3 секунды шлюза повтора перед следующей попыткой.
+      Future<void> runOutAttempt() async {
+        clock.elapse(const Duration(seconds: 10));
+        await pumpUntil(
+          () => transport.centralRetryGatePending,
+          'после исчерпания ожидания запланирован шлюз повтора',
+        );
+        clock.elapse(const Duration(seconds: 3));
+        await settle();
+      }
+
+      client.callErrors['Connect'] = DBusMethodResponseException(
+        DBusMethodErrorResponse('org.bluez.Error.InProgress', []),
+      );
+      await runOutAttempt();
+      await runOutAttempt();
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+        reason: 'повторные попытки не посылают новый Connect поверх текущего',
+      );
+      clock.elapse(const Duration(seconds: 30));
+      await settle();
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+      );
+      expect(events, isEmpty);
+      expect(
+        transport.diagnostics.any(
+          (message) => message.contains('central retry limit reached'),
+        ),
+        isTrue,
+      );
+
+      // BlueZ завершает подключение: сигнал возвращает соседа через проверку
+      // GATT — по-прежнему ровно один Connect за всё время.
+      client.completePeerConnection();
+      client.emit(
+        BluezPropertiesChanged(
+          DBusObjectPath(fakePeerDevicePath),
+          'org.bluez.Device1',
+          {'Connected': DBusBoolean(true)},
+        ),
+      );
+      await pumpUntil(
+        () => events.any((event) => event.type == TransportEventType.connected),
+        'сигнал BlueZ восстанавливает соседа через проверку GATT',
+      );
+      expect(
+        client.methodCalls.where((call) => call == 'Connect'),
+        hasLength(1),
+      );
+      expect(client.called('StartNotify'), isTrue);
+      await transport.stop();
+    },
+  );
 
   test(
     'готовый GATT восстанавливается собственным StartNotify без Connect',
@@ -234,6 +294,64 @@ void main() {
         hasLength(1),
       );
       expect(events.first.type, TransportEventType.connected);
+      await transport.stop();
+    },
+  );
+
+  test(
+    'подписка подтверждается на характеристику открываемого линка',
+    () async {
+      client.addPeerDevice();
+      client.addPeerCharacteristic();
+      client.callGates['StartNotify'] = Deferred();
+      await transport.start(launch);
+      await pumpUntil(() => client.called('StartNotify'));
+
+      // Пока StartNotify первой характеристики в полёте, сосед публикует
+      // другую характеристику Mesh вместо прежней.
+      client.objects.remove(DBusObjectPath(fakePeerCharacteristicPath));
+      client.objects[DBusObjectPath(
+        '$fakePeerDevicePath/service0020/char0022',
+      )] = {
+        'org.bluez.GattCharacteristic1': {
+          'UUID': DBusString('c0e0a4f1-8d75-4f4a-a111-25a4a8f31932'),
+          'Flags': DBusArray.string(['write', 'notify']),
+          'Notifying': DBusBoolean(false),
+        },
+      };
+      client.callGates['StartNotify']!.complete();
+      await pumpUntil(
+        () => transport.centralRetryGatePending,
+        'замена характеристики без своей подписки не открывает линк',
+      );
+      expect(
+        events.where((event) => event.type == TransportEventType.connected),
+        isEmpty,
+        reason: 'нет подписки на новую характеристику — нет Connected',
+      );
+
+      // Повторная попытка подписывается на новую характеристику и открывает
+      // линк именно на неё.
+      clock.elapse(const Duration(seconds: 3));
+      await pumpUntil(
+        () => events.any((event) => event.type == TransportEventType.connected),
+        'повторная попытка открывает линк на новую характеристику',
+      );
+      expect(
+        client.methodCalls.where((call) => call == 'StartNotify'),
+        hasLength(2),
+        reason: 'вторая подписка выполняется собственным StartNotify',
+      );
+      final connection = events
+          .lastWhere((event) => event.type == TransportEventType.connected)
+          .connection;
+      await transport.send(connection, Uint8List.fromList([1, 2, 3]));
+      final write = client.calls.lastWhere((call) => call.$1 == 'WriteValue');
+      expect(
+        write.$2.value,
+        '/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/service0020/char0022',
+        reason: 'линк адресует характеристику с собственной подпиской',
+      );
       await transport.stop();
     },
   );
@@ -458,6 +576,65 @@ void main() {
     },
   );
 
+  test('снимок не продлевает срок ожидания готового GATT', () async {
+    client.addPeerDevice();
+    client.addPeerCharacteristic();
+    client.callErrors['Connect'] = TimeoutException('Connect reply timed out');
+    await transport.start(launch);
+    await settle();
+
+    // Опрос готового GATT идёт циклами по 250 мс; на последнем такте перед
+    // сроком снимок зависает на шлюзе теста.
+    for (var tick = 0; tick < 38; tick++) {
+      clock.elapse(const Duration(milliseconds: 250));
+      await settle();
+    }
+    client.managedObjectsGate = Deferred();
+    final pollsBefore = client.methodCalls
+        .where((call) => call == 'GetManagedObjects')
+        .length;
+    clock.elapse(const Duration(milliseconds: 250));
+    await settle();
+    expect(
+      client.methodCalls.where((call) => call == 'GetManagedObjects').length,
+      pollsBefore + 1,
+      reason: 'последний снимок срока завис на шлюзе',
+    );
+
+    // Ответ снимка за сроком не принимается: срок истекает вовремя, попытка
+    // заканчивается ограниченным исходом без Connected.
+    clock.elapse(const Duration(milliseconds: 3750));
+    await pumpUntil(
+      () => transport.centralRetryGatePending,
+      'истёгший срок планирует шлюз повтора',
+    );
+    expect(
+      events.where((event) => event.type == TransportEventType.connected),
+      isEmpty,
+      reason: 'снимок не может опубликовать Connected за сроком',
+    );
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+
+    // Зависший ответ снимка позже ни на что не влияет.
+    client.managedObjectsGate!.complete();
+    await settle();
+    expect(
+      events.where((event) => event.type == TransportEventType.connected),
+      isEmpty,
+    );
+
+    // BlueZ завершает подключение: следующая попытка восстанавливает подписку
+    // через готовый GATT, по-прежнему без второго Connect.
+    client.completePeerConnection();
+    clock.elapse(const Duration(seconds: 3));
+    await pumpUntil(
+      () => events.any((event) => event.type == TransportEventType.connected),
+      'следующая попытка восстанавливается через готовый GATT',
+    );
+    expect(client.methodCalls.where((call) => call == 'Connect'), hasLength(1));
+    await transport.stop();
+  });
+
   test(
     'STOP во время снимка BlueZ не оставляет старых событий, новый START восстанавливается',
     () async {
@@ -494,6 +671,13 @@ void main() {
 
       await transport.stop().timeout(const Duration(seconds: 2));
       await settle();
+      // Зависший ответ ещё удерживается шлюзом: STOP обязан завершить
+      // ожидание вместе с его таймером срока, не дожидаясь ответа.
+      expect(
+        clock.hasPendingTimers,
+        isFalse,
+        reason: 'STOP отменяет таймер срока зависшего снимка',
+      );
       expect(
         events.where((event) => event.type == TransportEventType.connected),
         hasLength(1),

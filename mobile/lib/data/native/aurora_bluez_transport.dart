@@ -138,6 +138,13 @@ final class _Session {
   /// Устройство, чей повтор занимает единственный слот таймера повтора.
   String? centralRetryTimerDevice;
 
+  /// Устройства с неопределённым Connect: ответ истёг или пришёл InProgress,
+  /// поэтому завершение запроса в BlueZ не подтверждено. Пока состояние
+  /// держится, попытки не посылают новый Connect и восстанавливаются только
+  /// через проверку GATT; снимают его подтверждённые факты — открытый линк,
+  /// сигнал Connected=false или исчезновение устройства.
+  final connectIndefinite = <String>{};
+
   /// Last device properties seen for a central attempt path (kept bounded:
   /// one entry per in-flight/retry device).
   final lastDeviceProperties = <String, Map<String, DBusValue>>{};
@@ -932,9 +939,10 @@ final class AuroraBluezTransport implements BleTransport {
   /// давал тайм-ауты, InProgress и profile-unavailable в журнале 1.3.0-1.
   /// Ответ Connect с AlreadyConnected уходит в проверку GATT, тайм-аут и
   /// InProgress — в ограниченное ожидание текущего подключения без нового
-  /// запроса поверх него. Подписка подтверждается только собственным
-  /// успешным StartNotify; линк открывается после повторной сверки сессии,
-  /// попытки и GATT.
+  /// запроса поверх него. Неопределённое состояние Connect сохраняется между
+  /// попытками сессии: последующие попытки восстанавливаются только проверкой
+  /// GATT. Подписка подтверждается только собственным успешным StartNotify;
+  /// линк открывается после повторной сверки сессии, попытки и GATT.
   Future<void> _connectCentral(
     _Session session,
     DBusObjectPath device,
@@ -948,13 +956,16 @@ final class AuroraBluezTransport implements BleTransport {
       if (!_attemptCurrent(session, attempt, device)) return;
       _checkCurrent(session);
       var characteristic = _ownedPeerCharacteristic(initial, device);
-      var connectPending = false;
+      // Неопределённое состояние предыдущей попытки сохраняется между
+      // попытками: пока Connect в BlueZ не подтверждён, новый запрос не
+      // запускается.
+      var connectPending = session.connectIndefinite.contains(device.value);
       var peerResolved = false;
       if (characteristic == null) {
         final connected =
             initial[device]?[_deviceInterface]?['Connected']?.asBoolean() ??
             false;
-        if (!connected) {
+        if (!connected && !connectPending) {
           // Ровно один Connect на попытку: уже подключённое устройство
           // повторным запросом не дёргается.
           try {
@@ -970,6 +981,7 @@ final class AuroraBluezTransport implements BleTransport {
               // BlueZ держит линк: решение принимает проверка GATT ниже.
             } else if (message.contains('org.bluez.Error.InProgress')) {
               connectPending = true;
+              session.connectIndefinite.add(device.value);
             } else {
               rethrow;
             }
@@ -977,6 +989,7 @@ final class AuroraBluezTransport implements BleTransport {
             // Ответ с тайм-аутом не отменяет Connect в BlueZ: ждём текущее
             // подключение, а не начинаем новое.
             connectPending = true;
+            session.connectIndefinite.add(device.value);
           }
           if (!_attemptCurrent(session, attempt, device)) return;
           _checkCurrent(session);
@@ -987,9 +1000,17 @@ final class AuroraBluezTransport implements BleTransport {
       while (characteristic == null &&
           _attemptCurrent(session, attempt, device) &&
           _clock.now().isBefore(deadline)) {
-        final objects = await _boundedSnapshot(session);
+        // Снимок ограничен оставшимся временем срока: его собственный ответ
+        // не может продлить ожидание за дедлайн.
+        final objects = await _boundedSnapshot(
+          session,
+          budget: deadline.difference(_clock.now()),
+        );
         if (!_attemptCurrent(session, attempt, device)) return;
         _checkCurrent(session);
+        // Ответ снимка не продлевает срок: после возврата дедлайн
+        // перепроверяется, даже если в снимке нашлась характеристика.
+        if (!_clock.now().isBefore(deadline)) break;
         characteristic = _ownedPeerCharacteristic(objects, device);
         if (characteristic != null) break;
         if (!connectPending) {
@@ -1054,22 +1075,26 @@ final class AuroraBluezTransport implements BleTransport {
       final fresh = await _boundedSnapshot(session);
       if (!_attemptCurrent(session, attempt, device)) return;
       _checkCurrent(session);
-      final confirmed = _ownedPeerCharacteristic(fresh, device);
-      if (confirmed == null) {
+      // Линк открывается только на ту характеристику, на которую эта попытка
+      // сама подписалась: замена характеристики соседом без нашей подписки
+      // не подтверждает линк, попытка повторяется заново.
+      if (_ownedPeerCharacteristic(fresh, device) != characteristic) {
         throw _PeerServicesUnavailable(device, servicesResolved: true);
       }
-      characteristic = confirmed;
       // An incoming write may already have opened this physical link while
       // StartNotify was pending. Keep its identity and partially read packet.
       final existing = _liveLinkByPath(session, device.value);
       if (existing != null) {
         session.centralRetries.remove(device.value);
+        session.connectIndefinite.remove(device.value);
         _logStage('central.existing-link-retained', link: existing.id.value);
         return;
       }
       final link = _openLink(session, _LinkRole.central, device.value)
         ..peerCharacteristic = characteristic;
       session.centralRetries.remove(device.value);
+      // Линк открыт: состояние неопределённого Connect подтверждено и снято.
+      session.connectIndefinite.remove(device.value);
       _emit(
         session,
         link,
@@ -1170,12 +1195,14 @@ final class AuroraBluezTransport implements BleTransport {
   }
 
   /// Один ограниченный снимок ObjectManager: зависший запрос завершается по
-  /// сроку [snapshotBudget], а разборка сессии завершает ожидание отменой.
-  /// Поздний результат снимка, оставшегося за сроком, на попытку не влияет.
-  Future<BluezObjects> _boundedSnapshot(_Session session) {
+  /// сроку [budget] (по умолчанию [snapshotBudget]), а разборка сессии
+  /// завершает ожидание отменой вместе с отменой таймера срока. Поздний
+  /// результат снимка, оставшегося за сроком, на попытку не влияет.
+  Future<BluezObjects> _boundedSnapshot(_Session session, {Duration? budget}) {
+    final allowance = budget ?? snapshotBudget;
     final work = session.client.getManagedObjects();
     final expiry = Completer<void>();
-    final timer = _clock.timer(snapshotBudget, () {
+    final timer = _clock.timer(allowance, () {
       if (!expiry.isCompleted) expiry.complete();
     });
     // Поздний результат зависшего снимка не влияет на завершённую попытку.
@@ -1188,12 +1215,12 @@ final class AuroraBluezTransport implements BleTransport {
     return Future.any<BluezObjects>([
       work,
       expiry.future.then<BluezObjects>((_) {
-        throw TimeoutException(
-          'Снимок BlueZ не завершился за срок',
-          snapshotBudget,
-        );
+        throw TimeoutException('Снимок BlueZ не завершился за срок', allowance);
       }),
       session.aborted.then<BluezObjects>((_) {
+        // STOP завершает ожидание вместе с его таймером: зависший ответ не
+        // оставляет активных таймеров после разборки.
+        timer.cancel();
         throw const _TransportAborted();
       }),
     ]);
@@ -1267,6 +1294,9 @@ final class AuroraBluezTransport implements BleTransport {
   void _deviceGone(_Session session, DBusObjectPath device) {
     if (!_isCurrent(session)) return;
     _cancelCentralRetry(session, device);
+    // Устройство исчезло: неопределённый Connect больше не действует, новая
+    // попытка не будет запросом поверх него.
+    session.connectIndefinite.remove(device.value);
     session.lastDeviceProperties.remove(device.value);
     for (final link in session.links.toList()) {
       if (link.alive && link.path == device.value) {
