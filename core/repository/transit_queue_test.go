@@ -452,3 +452,135 @@ func TestTransitQueueKeepsChatHistoryUntouched(t *testing.T) {
 		t.Fatalf("история изменилась очередью: %+v err %v", page, err)
 	}
 }
+
+// forwardingMeta — метаданные подготовленного DATA для тестов.
+func forwardingMeta(prev identity.NodeID, id byte, hop uint32) TransitMeta {
+	return TransitMeta{PacketID: protocol.PacketID{id}, HopLimit: hop, PrevNode: prev}
+}
+
+func TestTransitQueueForwardingEnqueueReadyAndCursor(t *testing.T) {
+	_, queue, clock := openTransitDB(t)
+	sender, relay, recipient := identity.NodeID{0xA1}, identity.NodeID{0xB1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	first, _, err := queue.EnqueueForForwarding(ctx,
+		transitMessage(sender, recipient, 1, "первое"), forwardingMeta(relay, 0x21, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := queue.EnqueueForForwarding(ctx,
+		transitMessage(sender, recipient, 2, "второе"), forwardingMeta(relay, 0x22, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Обычная постановка без метаданных не отправляется автоматически.
+	if _, _, err := queue.Enqueue(ctx, transitMessage(sender, recipient, 3, "без метаданных")); err != nil {
+		t.Fatal(err)
+	}
+	// Другой адресат не попадает в выборку.
+	if _, _, err := queue.EnqueueForForwarding(ctx,
+		transitMessage(sender, relay, 4, "не мне"), forwardingMeta(sender, 0x24, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := queue.ReadyForForwarding(ctx, recipient, 0, 1)
+	if err != nil || len(page) != 1 {
+		t.Fatalf("первая порция: %+v err %v", page, err)
+	}
+	if page[0].Seq != first.Seq || page[0].Meta != (TransitMeta{
+		PacketID: protocol.PacketID{0x21}, HopLimit: 1, PrevNode: relay,
+	}) {
+		t.Fatalf("метаданные первой записи: %+v", page[0])
+	}
+	// Курсорная выборка продолжает после seq первой записи.
+	rest, err := queue.ReadyForForwarding(ctx, recipient, page[0].Seq, 10)
+	if err != nil || len(rest) != 1 || rest[0].Seq != second.Seq {
+		t.Fatalf("вторая порция: %+v err %v", rest, err)
+	}
+	if got, err := queue.ReadyForForwarding(ctx, relay, 0, 10); err != nil || len(got) != 1 {
+		t.Fatalf("выборка по другому адресату: %+v err %v", got, err)
+	}
+	// Истёкшие записи не возвращаются.
+	clock.advance(11 * time.Minute)
+	if list, err := queue.ReadyForForwarding(ctx, recipient, 0, 10); err != nil || len(list) != 0 {
+		t.Fatalf("просроченные записи вернулись: %+v err %v", list, err)
+	}
+}
+
+func TestTransitQueueForwardingDuplicateKeepsBudgetAndTimes(t *testing.T) {
+	_, queue, _ := openTransitDB(t)
+	sender, relay, recipient := identity.NodeID{0xA1}, identity.NodeID{0xB1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	message := transitMessage(sender, recipient, 5, "текст")
+	first, duplicate, err := queue.EnqueueForForwarding(ctx,
+		message, forwardingMeta(relay, 0x25, 2))
+	if err != nil || duplicate {
+		t.Fatalf("первая постановка: %+v duplicate=%v err %v", first, duplicate, err)
+	}
+	// Повтор с большим бюджетом: сохранённый бюджет и времена прежние.
+	repeat, duplicate, err := queue.EnqueueForForwarding(ctx,
+		message, forwardingMeta(relay, 0x26, 4))
+	if err != nil || !duplicate {
+		t.Fatalf("повтор: duplicate=%v err %v", duplicate, err)
+	}
+	if repeat.Seq != first.Seq || repeat.ExpiresAtUnixMS != first.ExpiresAtUnixMS {
+		t.Fatalf("повтор изменил запись: %+v против %+v", repeat, first)
+	}
+	page, err := queue.ReadyForForwarding(ctx, recipient, 0, 10)
+	if err != nil || len(page) != 1 {
+		t.Fatalf("выборка после повтора: %+v err %v", page, err)
+	}
+	if page[0].Meta.HopLimit != 2 || page[0].Meta.PacketID != (protocol.PacketID{0x25}) {
+		t.Fatalf("метаданные после повтора с большим бюджетом: %+v", page[0].Meta)
+	}
+	// Повтор с меньшим бюджетом допускает только уменьшение.
+	if _, _, err := queue.EnqueueForForwarding(ctx,
+		message, forwardingMeta(relay, 0x27, 1)); err != nil {
+		t.Fatal(err)
+	}
+	page, err = queue.ReadyForForwarding(ctx, recipient, 0, 10)
+	if err != nil || len(page) != 1 || page[0].Meta.HopLimit != 1 {
+		t.Fatalf("бюджет после уменьшения: %+v err %v", page, err)
+	}
+}
+
+func TestTransitQueueForwardingValidation(t *testing.T) {
+	_, queue, _ := openTransitDB(t)
+	sender, relay, recipient := identity.NodeID{0xA1}, identity.NodeID{0xB1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		meta TransitMeta
+	}{
+		{"нулевой бюджет", forwardingMeta(relay, 0x31, 0)},
+		{"нулевой предыдущий узел", TransitMeta{PacketID: protocol.PacketID{0x32}, HopLimit: 1}},
+	} {
+		if _, _, err := queue.EnqueueForForwarding(ctx,
+			transitMessage(sender, recipient, 6, tc.name), tc.meta); !errors.Is(err, ErrTransitInvalid) {
+			t.Fatalf("%s: err %v", tc.name, err)
+		}
+	}
+}
+
+// Дубль постановки для строки версии 3 без метаданных добавляет бюджет
+// реально пришедшего пакета: выдумывать его из маршрута нельзя, но
+// фактически повторившийся пакет несёт собственный оставшийся бюджет.
+func TestTransitQueueForwardingLegacyRowGainsRealBudget(t *testing.T) {
+	_, queue, _ := openTransitDB(t)
+	sender, relay, recipient := identity.NodeID{0xA1}, identity.NodeID{0xB1}, identity.NodeID{0xC1}
+	ctx := context.Background()
+	message := transitMessage(sender, recipient, 7, "из версии 3")
+	if _, _, err := queue.Enqueue(ctx, message); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := queue.ReadyForForwarding(ctx, recipient, 0, 10); err != nil || len(page) != 0 {
+		t.Fatalf("строка без метаданных вернулась: %+v err %v", page, err)
+	}
+	if _, _, err := queue.EnqueueForForwarding(ctx,
+		message, forwardingMeta(relay, 0x37, 3)); err != nil {
+		t.Fatal(err)
+	}
+	page, err := queue.ReadyForForwarding(ctx, recipient, 0, 10)
+	if err != nil || len(page) != 1 || page[0].Meta.HopLimit != 3 {
+		t.Fatalf("строка без метаданных не получила реальный бюджет: %+v err %v", page, err)
+	}
+}
