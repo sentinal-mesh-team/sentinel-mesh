@@ -68,10 +68,10 @@ func NetworkInitialize() C.int32_t {
 	return netOK
 }
 
-// NetworkInitializeWithRoutes creates the Engine with a static route table.
-// The JSON configuration is validated completely first; the Engine and the
-// adapter are published only on success, so a rejected configuration leaves
-// the bridge state untouched. Reconfiguration requires the regular Shutdown.
+// NetworkInitializeWithRoutes создаёт Engine со статической таблицей
+// маршрутов. Сначала конфигурация проверяется целиком; Engine и адаптер
+// публикуются только при успехе, поэтому отклонённая конфигурация не меняет
+// состояние bridge. Другая таблица требует штатного Shutdown.
 //
 //export NetworkInitializeWithRoutes
 func NetworkInitializeWithRoutes(config *C.uchar, configLen C.int32_t) C.int32_t {
@@ -82,8 +82,8 @@ func NetworkInitializeWithRoutes(config *C.uchar, configLen C.int32_t) C.int32_t
 	return C.int32_t(initializeNetworkWithRoutes(data))
 }
 
-// initializeNetworkWithRoutes is the Go body of the static entry point,
-// testable without cgo in the package tests.
+// initializeNetworkWithRoutes — тело статической точки входа, доступное
+// тестам пакета без cgo.
 func initializeNetworkWithRoutes(data []byte) int32 {
 	if len(data) == 0 || len(data) > networkConfigMaxBytes {
 		return netInvalid

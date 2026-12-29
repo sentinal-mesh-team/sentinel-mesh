@@ -188,7 +188,8 @@ final class _NodeDialogOpenerState extends ConsumerState<_NodeDialogOpener> {
   }
 
   void _open() {
-    final profile = ref.read(localProfileProvider).asData?.value;
+    final profileState = ref.read(localProfileProvider);
+    final profile = profileState.asData?.value;
     final NodeId id;
     try {
       id = NodeId(_input.text);
@@ -200,7 +201,17 @@ final class _NodeDialogOpenerState extends ConsumerState<_NodeDialogOpener> {
       setState(() => _error = 'Нулевой NodeID не адресует участника сети');
       return;
     }
-    if (profile != null && profile.id == id) {
+    // Без загруженного профиля нельзя отличить чужой NodeID от собственного:
+    // переход блокируется с понятным состоянием формы вместо обхода проверки.
+    if (profile == null) {
+      setState(
+        () => _error = profileState.isLoading
+            ? 'Профиль устройства ещё загружаются, повторите попытку'
+            : 'Профиль устройства недоступен, повторите попытку',
+      );
+      return;
+    }
+    if (profile.id == id) {
       setState(() => _error = 'Это ваш собственный NodeID');
       return;
     }

@@ -174,6 +174,9 @@ void main() {
       network: bridge.network,
       configuration: aConfig,
     );
+    // Успешная статическая инициализация переводит мост в initialized, как
+    // обычный initialize: последующие вызовы и close видят честное состояние.
+    expect(bridge.network.state, NetworkEngineState.initialized);
 
     final testRadio = _TestRadio();
     radio = testRadio;

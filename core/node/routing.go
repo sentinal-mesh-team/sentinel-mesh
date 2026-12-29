@@ -9,8 +9,9 @@ import (
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/protocol"
 )
 
-// formatID renders a NodeID as lowercase hex: recorded error texts cross the
-// C ABI to Dart and must stay valid UTF-8 even for raw 32-byte identifiers.
+// formatID печатает NodeID строчными hex-символами: тексты ошибок уходят
+// через C ABI в Dart и обязаны оставаться валидным UTF-8 даже для сырых
+// 32-байтовых идентификаторов.
 func formatID(id identity.NodeID) string { return hex.EncodeToString(id[:]) }
 
 var (

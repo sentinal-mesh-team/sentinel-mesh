@@ -100,9 +100,9 @@ final class NetworkBridge implements NetworkClient {
   final _TextDart _lastError;
   final _FreeDart _free;
 
-  /// The static-routes entry point is optional on old libraries, so its
-  /// symbol resolves at the first call and a missing symbol stays visible
-  /// to that caller only.
+  /// Точка входа статических маршрутов необязательна в старых библиотеках,
+  /// поэтому символ разрешается при первом вызове, а отсутствие символа
+  /// остаётся видимым только этому вызывающему.
   _InitRoutesDart? _initializeWithRoutes;
 
   static const _initializeWithRoutesSymbol = 'NetworkInitializeWithRoutes';
@@ -125,11 +125,12 @@ final class NetworkBridge implements NetworkClient {
     }
   }
 
-  /// Creates the Engine with a static route table from the JSON UTF-8
-  /// configuration. The bytes are copied by Go before the call returns.
-  /// Non-zero codes follow the static ABI contract: -1 invalid argument or
-  /// configuration, -2 no open database, -3 engine already exists, -6
-  /// internal failure.
+  /// Создаёт Engine со статической таблицей маршрутов из JSON UTF-8
+  /// конфигурации. Байты копируются Go до возврата вызова. Ненулевые коды
+  /// следуют контракту статического ABI: -1 неверные аргументы или
+  /// конфигурация, -2 БД не открыта, -3 движок уже существует, -6
+  /// внутренняя ошибка. Успех переводит состояние в `initialized`, как и
+  /// обычный `initialize`; отказ состояние не меняет.
   void initializeWithRoutes(String configuration) {
     final call =
         _initializeWithRoutes ??=
@@ -143,6 +144,9 @@ final class NetworkBridge implements NetworkClient {
     }
     try {
       _check(call(pointer, bytes.length), 'initializeWithRoutes');
+      if (_state == NetworkEngineState.uninitialized) {
+        _state = NetworkEngineState.initialized;
+      }
     } finally {
       if (pointer != nullptr) malloc.free(pointer);
     }

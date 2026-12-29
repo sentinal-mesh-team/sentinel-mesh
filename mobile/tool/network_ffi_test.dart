@@ -11,9 +11,9 @@ import 'package:mobile/core/network_ffi_models.dart';
 
 Future<void> main(List<String> args) async {
   if (args.isNotEmpty && args.first == 'peer') {
-    // A peer applies the static route table only when a template file is
-    // given; the placeholder "@LOCAL@" is replaced by the real profile NodeID
-    // because the identity exists only after the database is open.
+    // Одноранговый узел применяет статическую таблицу только когда передан
+    // файл-шаблон; заполнитель "@LOCAL@" заменяется настоящим NodeID
+    // профиля, потому что идентичность существует лишь после открытия базы.
     await _runPeer(args[1], routesTemplate: args.length > 2 ? args[2] : null);
     return;
   }
@@ -208,6 +208,10 @@ Future<void> main(List<String> args) async {
       await b.close();
     }
     await _pollingLifecycle('${directory.path}/polling.db');
+    await _staticInitState(
+      '${directory.path}/static-ok.db',
+      '${directory.path}/static-fail.db',
+    );
   } finally {
     await directory.delete(recursive: true);
   }
@@ -444,6 +448,56 @@ Future<void> _pollingLifecycle(String path) async {
   bridge.network.complete(stop);
   bridge.network.stopPolling();
   bridge.close();
+}
+
+/// Статическая инициализация через настоящий ABI: успех переводит состояние
+/// NetworkBridge в initialized, отказ оставляет uninitialized и не меняет
+/// состояние bridge.
+Future<void> _staticInitState(String okPath, String failPath) async {
+  final ok = GoBridge()..initialize(okPath);
+  try {
+    final profile = ok.getLocalProfile();
+    final peer = 'ff' * 32;
+    ok.network.initializeWithRoutes(
+      '{"version": 1, "localNodeId": "${profile.id}", '
+      '"routes": [{"destination": "$peer", "nextHop": "$peer", "hopLimit": 1}]}',
+    );
+    _expect(
+      ok.network.state == NetworkEngineState.initialized,
+      'successful static init did not update the bridge state',
+    );
+    // Повтор обычной инициализации сохраняет состояние и не меняет движок.
+    ok.network.initialize();
+    _expect(
+      ok.network.state == NetworkEngineState.initialized,
+      'repeat initialize lost the initialized state',
+    );
+  } finally {
+    ok.close();
+  }
+
+  final fail = GoBridge()..initialize(failPath);
+  try {
+    var rejected = false;
+    try {
+      fail.network.initializeWithRoutes('{"version": 2}');
+    } on NetworkFfiException catch (error) {
+      rejected = error.code == -1;
+    }
+    _expect(rejected, 'invalid static configuration was accepted');
+    _expect(
+      fail.network.state == NetworkEngineState.uninitialized,
+      'failed static init changed the bridge state',
+    );
+    // Прямой режим после отказа конфигурации остаётся доступным.
+    fail.network.initialize();
+    _expect(
+      fail.network.state == NetworkEngineState.initialized,
+      'direct init after failed static init did not initialize',
+    );
+  } finally {
+    fail.close();
+  }
 }
 
 Future<void> _runPeer(String path, {String? routesTemplate}) async {

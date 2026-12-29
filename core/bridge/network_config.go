@@ -14,17 +14,17 @@ import (
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/protocol"
 )
 
-// Static stand configuration is process-local: it is parsed once at Engine
-// creation, never stored in SQLite and never updated at runtime. Restart
-// with another table requires the regular Shutdown and a fresh open.
+// Статическая конфигурация стенда локальна для процесса: она разбирается
+// один раз при создании Engine, не сохраняется в SQLite и не меняется во
+// время работы. Другая таблица требует штатного Shutdown и нового открытия.
 const (
 	networkConfigVersion   = 1
 	networkConfigMaxBytes  = 16_384
 	networkConfigMaxRoutes = 64
 )
 
-// errNetworkProfileRead separates the untestable-from-host failure of reading
-// the open profile (-6) from configuration value mistakes (-1).
+// errNetworkProfileRead отделяет недостижимую с корректной БД ошибку чтения
+// открытого профиля (код -6) от неверных значений конфигурации (код -1).
 var errNetworkProfileRead = errors.New("read local profile")
 
 type networkRouteJSON struct {
@@ -39,9 +39,9 @@ type networkConfigJSON struct {
 	Routes      *[]networkRouteJSON `json:"routes"`
 }
 
-// parseNetworkConfig decodes and validates the whole table before any Engine
-// state changes. Every mistake is reported as one error; the caller decides
-// the ABI code.
+// parseNetworkConfig разбирает и проверяет всю таблицу до любых изменений
+// состояния Engine. Каждая ошибка возвращается одним значением; код ABI
+// выбирает вызывающий.
 func parseNetworkConfig(data []byte) (identity.NodeID, map[identity.NodeID]node.Route, error) {
 	if len(data) == 0 {
 		return identity.NodeID{}, nil, errors.New("empty configuration")
@@ -102,8 +102,8 @@ func parseNetworkConfig(data []byte) (identity.NodeID, map[identity.NodeID]node.
 	return localID, routes, nil
 }
 
-// parseNodeIDString accepts exactly 64 hex characters of any case that form
-// a non-zero NodeID.
+// parseNodeIDString принимает ровно 64 hex-символа любого регистра,
+// образующие ненулевой NodeID.
 func parseNodeIDString(value string) (identity.NodeID, error) {
 	var id identity.NodeID
 	if len(value) != 2*len(id) {
@@ -120,8 +120,8 @@ func parseNodeIDString(value string) (identity.NodeID, error) {
 	return id, nil
 }
 
-// staticNetworkRoutes validates the configuration against the open profile
-// and builds the Engine table. Profile reading is the only database access.
+// staticNetworkRoutes сверяет конфигурацию с открытым профилем и собирает
+// таблицу Engine. Чтение профиля — единственное обращение к базе.
 func staticNetworkRoutes(data []byte) (map[identity.NodeID]node.Route, error) {
 	localID, routes, err := parseNetworkConfig(data)
 	if err != nil {

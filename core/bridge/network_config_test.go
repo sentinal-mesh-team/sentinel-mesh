@@ -45,14 +45,14 @@ func TestNetworkInitializeWithRoutesWithoutDatabase(t *testing.T) {
 	if code := staticConfig(standConfig("ab"+strings.Repeat("11", 31), "cd"+strings.Repeat("22", 31), "ee"+strings.Repeat("33", 31))); code != -2 {
 		t.Fatalf("static init without database: code %d", code)
 	}
-	// An empty payload is an invalid argument before the state is examined.
+	// Пустой payload — неверный аргумент ещё до проверки состояния.
 	if code := staticConfig(""); code != -1 {
 		t.Fatalf("empty payload without database: code %d", code)
 	}
 }
 
 func TestNetworkInitializeWithRoutesAcceptsStandTable(t *testing.T) {
-	// One database for the whole test: every reopen keeps the same identity.
+	// Одна база на весь тест: каждое переоткрытие сохраняет идентичность.
 	path := filepath.Join(t.TempDir(), "sentinel.db")
 	if code := initialize(path); code != 0 {
 		t.Fatalf("initialize: code %d", code)
@@ -72,8 +72,8 @@ func TestNetworkInitializeWithRoutesAcceptsStandTable(t *testing.T) {
 	if network == nil || link == nil {
 		t.Fatal("static engine was not published")
 	}
-	// The regular initialization stays idempotent after the static one and
-	// must not replace the routed Engine.
+	// Обычная инициализация после статической остаётся идемпотентной и не
+	// заменяет маршрутизированный Engine.
 	if code := int(NetworkInitialize()); code != 0 {
 		t.Fatalf("direct init after static: code %d", code)
 	}
@@ -85,8 +85,8 @@ func TestNetworkInitializeWithRoutesAcceptsStandTable(t *testing.T) {
 		t.Fatalf("shutdown: code %d", code)
 	}
 
-	// Hop budget boundaries: 1 and the protocol maximum are both accepted;
-	// hex NodeIDs of any case are accepted by the parser.
+	// Границы бюджета хопов: принимаются и 1, и максимум протокола; парсер
+	// принимает hex-символы любого регистра.
 	if code := initialize(path); code != 0 {
 		t.Fatalf("reinitialize: code %d", code)
 	}
@@ -103,7 +103,7 @@ func TestNetworkInitializeWithRoutesAcceptsStandTable(t *testing.T) {
 		t.Fatalf("shutdown: code %d", code)
 	}
 
-	// The size boundary: a valid table padded to exactly 16384 bytes fits.
+	// Граница размера: таблица, дополненная ровно до 16384 байт, проходит.
 	if code := initialize(path); code != 0 {
 		t.Fatalf("reinitialize: code %d", code)
 	}
@@ -166,15 +166,15 @@ func TestNetworkInitializeWithRoutesRejectsInvalidConfigurations(t *testing.T) {
 		}
 	}
 
-	// A rejected configuration leaves no state: the direct engine is still
-	// created afterwards and a further static attempt is a state error.
+	// Отклонённая конфигурация не оставляет состояния: прямой Engine создаётся
+	// после отказа, а повторная статическая попытка — ошибка состояния.
 	if code := int(NetworkInitialize()); code != 0 {
 		t.Fatalf("direct init after failures: code %d", code)
 	}
 	if code := staticConfig(valid); code != -3 {
 		t.Fatalf("static init with existing engine: code %d", code)
 	}
-	// The direct engine stays untouched by the rejected static attempt.
+	// Прямой Engine не затронут отклонённой статической попыткой.
 	if code := int(NetworkInitialize()); code != 0 {
 		t.Fatalf("direct init repeat: code %d", code)
 	}

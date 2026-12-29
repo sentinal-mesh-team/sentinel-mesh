@@ -105,6 +105,36 @@ final class _RecordingChatRepository extends _SavedOnlyChatRepository {
   }
 }
 
+/// Профиль, который не завершает загрузку до явного вызова [complete]:
+/// воспроизводит переход по NodeID до появления собственного идентификатора.
+final class _DelayedProfileRepository implements LocalProfileRepository {
+  _DelayedProfileRepository(this.profile);
+
+  final LocalProfile profile;
+  final _gate = Completer<void>();
+
+  void complete() {
+    if (!_gate.isCompleted) _gate.complete();
+  }
+
+  @override
+  Future<LocalProfile> get() async {
+    await _gate.future;
+    return profile;
+  }
+
+  @override
+  Future<void> updateName(String name) async {}
+}
+
+final class _FailingProfileRepository implements LocalProfileRepository {
+  @override
+  Future<LocalProfile> get() async => throw StateError('профиль недоступен');
+
+  @override
+  Future<void> updateName(String name) async {}
+}
+
 /// Отдельный роутер с теми же адресами, что и production: маршрут чата
 /// показывает полученный NodeID, чтобы тест видел нормализацию.
 GoRouter _nodeDialogRouter() => GoRouter(
@@ -122,6 +152,17 @@ Future<void> _pumpNetworkScreen(
   WidgetTester tester, {
   required LocalProfile profile,
   required _RecordingChatRepository chat,
+}) => _pumpNetworkScreenWithRepository(
+  tester,
+  profileRepository: _FixedProfileRepository(profile),
+  chat: chat,
+);
+
+Future<void> _pumpNetworkScreenWithRepository(
+  WidgetTester tester, {
+  required LocalProfileRepository profileRepository,
+  required _RecordingChatRepository chat,
+  bool settle = true,
 }) async {
   final dependencies = AppDependencies.production(
     network: _FakeNetworkRepository(
@@ -139,26 +180,36 @@ Future<void> _pumpNetworkScreen(
     ProviderScope(
       overrides: [
         appDependenciesProvider.overrideWithValue(dependencies),
-        localProfileRepositoryProvider.overrideWithValue(
-          _FixedProfileRepository(profile),
-        ),
+        localProfileRepositoryProvider.overrideWithValue(profileRepository),
       ],
       child: MaterialApp.router(routerConfig: _nodeDialogRouter()),
     ),
   );
-  await tester.pumpAndSettle();
+  // Индикатор загрузки профиля анимируется бесконечно: ожидающий вариант
+  // прокручивает кадры без требования успокоения.
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+  }
 }
 
 void main() {
   /// Секция ручного диалога находится в конце вторичной панели: до неё
-  /// прокручивает ленивый список страницы.
-  Future<void> scrollToNodeDialog(WidgetTester tester) async {
+  /// прокручивает ленивый список страницы. При анимированном индикаторе
+  /// загрузки успокоение недостижимо, поэтому используется прокрутка кадров.
+  Future<void> scrollToNodeDialog(WidgetTester tester, {bool settle = true}) async {
     await tester.dragUntilVisible(
       find.text('Открыть диалог по NodeID'),
       find.byType(ListView).last,
       const Offset(0, -120),
     );
-    await tester.pumpAndSettle();
+    if (settle) {
+      await tester.pumpAndSettle();
+    } else {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
   }
 
   testWidgets('экран показывает честные переходы lifecycle', (tester) async {
@@ -391,4 +442,62 @@ void main() {
       expect(find.textContaining('диалог:'), findsNothing);
     },
   );
+
+  testWidgets('незагруженный профиль блокирует переход и не обходит проверку', (
+    tester,
+  ) async {
+    final chat = _RecordingChatRepository();
+    final delayedRepository = _DelayedProfileRepository(
+      LocalProfile(id: NodeId('11' * 32), name: 'A'),
+    );
+    await _pumpNetworkScreenWithRepository(
+      tester,
+      profileRepository: delayedRepository,
+      chat: chat,
+      settle: false,
+    );
+    await scrollToNodeDialog(tester, settle: false);
+
+    // Собственный NodeID до загрузки профиля: переход заблокирован с
+    // понятным состоянием формы, а не выполнен в обход проверки.
+    await tester.enterText(find.byType(TextField), '11' * 32);
+    await tester.tap(find.text('Открыть диалог по NodeID'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      find.text('Профиль устройства ещё загружаются, повторите попытку'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('диалог:'), findsNothing);
+
+    // После загрузки профиля карточка «Этот узел» перерисовывается и список
+    // сдвигается: повторная прокрутка возвращает кнопку в видимую область.
+    delayedRepository.complete();
+    await tester.pumpAndSettle();
+    await scrollToNodeDialog(tester);
+    await tester.tap(find.text('Открыть диалог по NodeID'));
+    await tester.pumpAndSettle();
+    expect(find.text('Это ваш собственный NodeID'), findsOneWidget);
+    expect(find.textContaining('диалог:'), findsNothing);
+  });
+
+  testWidgets('недоступный профиль блокирует переход с сообщением формы', (
+    tester,
+  ) async {
+    final chat = _RecordingChatRepository();
+    await _pumpNetworkScreenWithRepository(
+      tester,
+      profileRepository: _FailingProfileRepository(),
+      chat: chat,
+    );
+    await scrollToNodeDialog(tester);
+
+    await tester.enterText(find.byType(TextField), '22' * 32);
+    await tester.tap(find.text('Открыть диалог по NodeID'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Профиль устройства недоступен, повторите попытку'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('диалог:'), findsNothing);
+  });
 }
