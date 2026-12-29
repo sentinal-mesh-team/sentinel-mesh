@@ -318,7 +318,7 @@ void main() {
         if (settled) return true;
       }
       debugPrint(
-        'NEIGHBOR TIMEOUT a=${bridge!.network.neighbors().map((n) => n.nodeId)} '
+        'ТАЙМ-АУТ СОСЕДСТВА a=${bridge!.network.neighbors().map((n) => n.nodeId)} '
         'bErr=${(await nodeB.request({'op': 'error'}))['error']}');
       return false;
     });

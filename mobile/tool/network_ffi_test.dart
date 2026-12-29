@@ -762,15 +762,15 @@ void _invalidAbiArguments() {
   >('NetworkInitializeWithRoutes');
   _expect(
     initRoutes(nullptr, 0) == -1,
-    'NetworkInitializeWithRoutes accepted an empty configuration',
+    'NetworkInitializeWithRoutes принял пустую конфигурацию',
   );
   _expect(
     initRoutes(nullptr, 5) == -1,
-    'NetworkInitializeWithRoutes accepted a null pointer with a length',
+    'NetworkInitializeWithRoutes принял nil-указатель с ненулевой длиной',
   );
   _expect(
     initRoutes(nullptr, 16385) == -1,
-    'NetworkInitializeWithRoutes accepted an oversized length',
+    'NetworkInitializeWithRoutes принял превышенную длину',
   );
   final start = library
       .lookupFunction<

@@ -101,7 +101,7 @@ final class _RecordingChatRepository extends _SavedOnlyChatRepository {
   @override
   Future<ChatMessage> send(String peerNodeId, String text) async {
     sentTo.add(peerNodeId);
-    throw UnsupportedError('not used here');
+    throw UnsupportedError('здесь не используется');
   }
 }
 
