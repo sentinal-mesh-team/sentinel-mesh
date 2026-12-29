@@ -68,6 +68,50 @@ func NetworkInitialize() C.int32_t {
 	return netOK
 }
 
+// NetworkInitializeWithRoutes creates the Engine with a static route table.
+// The JSON configuration is validated completely first; the Engine and the
+// adapter are published only on success, so a rejected configuration leaves
+// the bridge state untouched. Reconfiguration requires the regular Shutdown.
+//
+//export NetworkInitializeWithRoutes
+func NetworkInitializeWithRoutes(config *C.uchar, configLen C.int32_t) C.int32_t {
+	data, ok := inputBytes(unsafe.Pointer(config), configLen, networkConfigMaxBytes)
+	if !ok {
+		return netInvalid
+	}
+	return C.int32_t(initializeNetworkWithRoutes(data))
+}
+
+// initializeNetworkWithRoutes is the Go body of the static entry point,
+// testable without cgo in the package tests.
+func initializeNetworkWithRoutes(data []byte) int32 {
+	if len(data) == 0 || len(data) > networkConfigMaxBytes {
+		return netInvalid
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if database == nil {
+		return netUninitialized
+	}
+	if network != nil {
+		return netState
+	}
+	routes, err := staticNetworkRoutes(data)
+	if err != nil {
+		if errors.Is(err, errNetworkProfileRead) {
+			return netInternal
+		}
+		return netInvalid
+	}
+	adapter := ffitransport.New()
+	engine, err := node.NewWithRoutes(database, database, adapter, routes)
+	if err != nil {
+		return netInternal
+	}
+	network, link = engine, adapter
+	return netOK
+}
+
 //export NetworkStart
 func NetworkStart(session *C.uint64_t) C.int32_t {
 	if session == nil {

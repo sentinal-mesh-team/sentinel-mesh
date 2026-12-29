@@ -11,7 +11,10 @@ import 'package:mobile/core/network_ffi_models.dart';
 
 Future<void> main(List<String> args) async {
   if (args.isNotEmpty && args.first == 'peer') {
-    await _runPeer(args[1]);
+    // A peer applies the static route table only when a template file is
+    // given; the placeholder "@LOCAL@" is replaced by the real profile NodeID
+    // because the identity exists only after the database is open.
+    await _runPeer(args[1], routesTemplate: args.length > 2 ? args[2] : null);
     return;
   }
   final directory = await Directory.systemTemp.createTemp(
@@ -443,11 +446,22 @@ Future<void> _pollingLifecycle(String path) async {
   bridge.close();
 }
 
-Future<void> _runPeer(String path) async {
+Future<void> _runPeer(String path, {String? routesTemplate}) async {
   _peerPath = path;
   var bridge = GoBridge();
   bridge.initialize(path);
-  bridge.network.initialize();
+  // Профиль открывается до сетевой инициализации: NodeID для статической
+  // конфигурации существует только после открытия базы.
+  final profile = bridge.getLocalProfile();
+  if (routesTemplate == null) {
+    bridge.network.initialize();
+  } else {
+    final configuration = File(routesTemplate).readAsStringSync().replaceAll(
+      '"@LOCAL@"',
+      '"${profile.id}"',
+    );
+    bridge.network.initializeWithRoutes(configuration);
+  }
   await for (final line
       in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
     final request = jsonDecode(line) as Map<String, dynamic>;
@@ -687,6 +701,22 @@ void _expect(bool condition, String reason) {
 void _invalidAbiArguments() {
   final library = DynamicLibrary.open(
     Platform.environment['SENTINEL_CORE_LIBRARY']!,
+  );
+  final initRoutes = library.lookupFunction<
+    Int32 Function(Pointer<Uint8>, Int32),
+    int Function(Pointer<Uint8>, int)
+  >('NetworkInitializeWithRoutes');
+  _expect(
+    initRoutes(nullptr, 0) == -1,
+    'NetworkInitializeWithRoutes accepted an empty configuration',
+  );
+  _expect(
+    initRoutes(nullptr, 5) == -1,
+    'NetworkInitializeWithRoutes accepted a null pointer with a length',
+  );
+  _expect(
+    initRoutes(nullptr, 16385) == -1,
+    'NetworkInitializeWithRoutes accepted an oversized length',
   );
   final start = library
       .lookupFunction<
