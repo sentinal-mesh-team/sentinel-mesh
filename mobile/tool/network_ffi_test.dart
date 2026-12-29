@@ -464,13 +464,13 @@ Future<void> _staticInitState(String okPath, String failPath) async {
     );
     _expect(
       ok.network.state == NetworkEngineState.initialized,
-      'successful static init did not update the bridge state',
+      'успешная статическая инициализация не обновила состояние моста',
     );
     // Повтор обычной инициализации сохраняет состояние и не меняет движок.
     ok.network.initialize();
     _expect(
       ok.network.state == NetworkEngineState.initialized,
-      'repeat initialize lost the initialized state',
+      'повторный initialize потерял состояние initialized',
     );
   } finally {
     ok.close();
@@ -484,16 +484,16 @@ Future<void> _staticInitState(String okPath, String failPath) async {
     } on NetworkFfiException catch (error) {
       rejected = error.code == -1;
     }
-    _expect(rejected, 'invalid static configuration was accepted');
+    _expect(rejected, 'неверная статическая конфигурация была принята');
     _expect(
       fail.network.state == NetworkEngineState.uninitialized,
-      'failed static init changed the bridge state',
+      'неудачная статическая инициализация изменила состояние моста',
     );
     // Прямой режим после отказа конфигурации остаётся доступным.
     fail.network.initialize();
     _expect(
       fail.network.state == NetworkEngineState.initialized,
-      'direct init after failed static init did not initialize',
+      'прямая инициализация после неудачной статической не выполнилась',
     );
   } finally {
     fail.close();

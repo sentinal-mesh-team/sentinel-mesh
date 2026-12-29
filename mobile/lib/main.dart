@@ -94,7 +94,7 @@ Future<void> main() async {
       try {
         bridge.close();
       } catch (closeError) {
-        debugPrint('Go core close after failure failed: $closeError');
+        debugPrint('Не удалось закрыть Go Core после ошибки: $closeError');
       }
     }
     runApp(

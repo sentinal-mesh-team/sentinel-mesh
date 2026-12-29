@@ -25,7 +25,7 @@ const (
 
 // errNetworkProfileRead отделяет недостижимую с корректной БД ошибку чтения
 // открытого профиля (код -6) от неверных значений конфигурации (код -1).
-var errNetworkProfileRead = errors.New("read local profile")
+var errNetworkProfileRead = errors.New("чтение локального профиля")
 
 type networkRouteJSON struct {
 	Destination *string `json:"destination"`
@@ -44,28 +44,28 @@ type networkConfigJSON struct {
 // выбирает вызывающий.
 func parseNetworkConfig(data []byte) (identity.NodeID, map[identity.NodeID]node.Route, error) {
 	if len(data) == 0 {
-		return identity.NodeID{}, nil, errors.New("empty configuration")
+		return identity.NodeID{}, nil, errors.New("пустая конфигурация")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var config networkConfigJSON
 	if err := decoder.Decode(&config); err != nil {
-		return identity.NodeID{}, nil, fmt.Errorf("decode configuration: %w", err)
+		return identity.NodeID{}, nil, fmt.Errorf("разбор конфигурации: %w", err)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err == nil {
-		return identity.NodeID{}, nil, errors.New("unexpected data after the configuration object")
+		return identity.NodeID{}, nil, errors.New("неожиданные данные после объекта конфигурации")
 	} else if !errors.Is(err, io.EOF) {
-		return identity.NodeID{}, nil, fmt.Errorf("unexpected data after the configuration object: %w", err)
+		return identity.NodeID{}, nil, fmt.Errorf("неожиданные данные после объекта конфигурации: %w", err)
 	}
 	if config.Version == nil || *config.Version != networkConfigVersion {
-		return identity.NodeID{}, nil, fmt.Errorf("unsupported version, exactly %d is required", networkConfigVersion)
+		return identity.NodeID{}, nil, fmt.Errorf("неподдерживаемая версия: требуется ровно %d", networkConfigVersion)
 	}
 	if config.LocalNodeID == nil {
-		return identity.NodeID{}, nil, errors.New("localNodeId is required")
+		return identity.NodeID{}, nil, errors.New("localNodeId обязателен")
 	}
 	if config.Routes == nil || len(*config.Routes) < 1 || len(*config.Routes) > networkConfigMaxRoutes {
-		return identity.NodeID{}, nil, fmt.Errorf("routes must contain 1 to %d entries", networkConfigMaxRoutes)
+		return identity.NodeID{}, nil, fmt.Errorf("routes должны содержать от 1 до %d записей", networkConfigMaxRoutes)
 	}
 	localID, err := parseNodeIDString(*config.LocalNodeID)
 	if err != nil {
@@ -74,28 +74,28 @@ func parseNetworkConfig(data []byte) (identity.NodeID, map[identity.NodeID]node.
 	routes := make(map[identity.NodeID]node.Route, len(*config.Routes))
 	for index, entry := range *config.Routes {
 		if entry.Destination == nil || entry.NextHop == nil {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d: destination and nextHop are required", index)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d: destination и nextHop обязательны", index)
 		}
 		destination, err := parseNodeIDString(*entry.Destination)
 		if err != nil {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d destination: %w", index, err)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d destination: %w", index, err)
 		}
 		nextHop, err := parseNodeIDString(*entry.NextHop)
 		if err != nil {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d nextHop: %w", index, err)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d nextHop: %w", index, err)
 		}
 		if entry.HopLimit == nil || *entry.HopLimit < 1 || *entry.HopLimit > protocol.MaxHopLimit {
 			return identity.NodeID{}, nil, fmt.Errorf(
-				"route %d hopLimit: integer 1 to %d is required", index, protocol.MaxHopLimit)
+				"маршрут %d hopLimit: требуется целое от 1 до %d", index, protocol.MaxHopLimit)
 		}
 		if destination == localID {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d destination is the local node", index)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d destination совпадает с локальным узлом", index)
 		}
 		if nextHop == localID {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d nextHop is the local node", index)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d nextHop совпадает с локальным узлом", index)
 		}
 		if _, duplicate := routes[destination]; duplicate {
-			return identity.NodeID{}, nil, fmt.Errorf("route %d repeats destination %s", index, destination)
+			return identity.NodeID{}, nil, fmt.Errorf("маршрут %d повторяет destination %s", index, destination)
 		}
 		routes[destination] = node.Route{NextHop: nextHop, HopLimit: *entry.HopLimit}
 	}
@@ -107,15 +107,15 @@ func parseNetworkConfig(data []byte) (identity.NodeID, map[identity.NodeID]node.
 func parseNodeIDString(value string) (identity.NodeID, error) {
 	var id identity.NodeID
 	if len(value) != 2*len(id) {
-		return id, errors.New("must be exactly 64 hex characters")
+		return id, errors.New("должно быть ровно 64 hex-символа")
 	}
 	raw, err := hex.DecodeString(value)
 	if err != nil {
-		return id, errors.New("must be exactly 64 hex characters")
+		return id, errors.New("должно быть ровно 64 hex-символа")
 	}
 	copy(id[:], raw)
 	if !id.Valid() {
-		return id, errors.New("must not be all zero bytes")
+		return id, errors.New("не должно состоять из нулевых байтов")
 	}
 	return id, nil
 }
@@ -133,7 +133,7 @@ func staticNetworkRoutes(data []byte) (map[identity.NodeID]node.Route, error) {
 	}
 	if profile.ID != localID {
 		return nil, fmt.Errorf(
-			"localNodeId %s does not match the open profile %s", localID, profile.ID)
+			"localNodeId %s не совпадает с открытым профилем %s", localID, profile.ID)
 	}
 	return routes, nil
 }
