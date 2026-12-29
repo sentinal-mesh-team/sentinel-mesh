@@ -11,7 +11,10 @@ import 'package:mobile/core/network_ffi_models.dart';
 
 Future<void> main(List<String> args) async {
   if (args.isNotEmpty && args.first == 'peer') {
-    await _runPeer(args[1]);
+    // Одноранговый узел применяет статическую таблицу только когда передан
+    // файл-шаблон; заполнитель "@LOCAL@" заменяется настоящим NodeID
+    // профиля, потому что идентичность существует лишь после открытия базы.
+    await _runPeer(args[1], routesTemplate: args.length > 2 ? args[2] : null);
     return;
   }
   final directory = await Directory.systemTemp.createTemp(
@@ -205,6 +208,10 @@ Future<void> main(List<String> args) async {
       await b.close();
     }
     await _pollingLifecycle('${directory.path}/polling.db');
+    await _staticInitState(
+      '${directory.path}/static-ok.db',
+      '${directory.path}/static-fail.db',
+    );
   } finally {
     await directory.delete(recursive: true);
   }
@@ -443,11 +450,72 @@ Future<void> _pollingLifecycle(String path) async {
   bridge.close();
 }
 
-Future<void> _runPeer(String path) async {
+/// Статическая инициализация через настоящий ABI: успех переводит состояние
+/// NetworkBridge в initialized, отказ оставляет uninitialized и не меняет
+/// состояние bridge.
+Future<void> _staticInitState(String okPath, String failPath) async {
+  final ok = GoBridge()..initialize(okPath);
+  try {
+    final profile = ok.getLocalProfile();
+    final peer = 'ff' * 32;
+    ok.network.initializeWithRoutes(
+      '{"version": 1, "localNodeId": "${profile.id}", '
+      '"routes": [{"destination": "$peer", "nextHop": "$peer", "hopLimit": 1}]}',
+    );
+    _expect(
+      ok.network.state == NetworkEngineState.initialized,
+      'успешная статическая инициализация не обновила состояние моста',
+    );
+    // Повтор обычной инициализации сохраняет состояние и не меняет движок.
+    ok.network.initialize();
+    _expect(
+      ok.network.state == NetworkEngineState.initialized,
+      'повторный initialize потерял состояние initialized',
+    );
+  } finally {
+    ok.close();
+  }
+
+  final fail = GoBridge()..initialize(failPath);
+  try {
+    var rejected = false;
+    try {
+      fail.network.initializeWithRoutes('{"version": 2}');
+    } on NetworkFfiException catch (error) {
+      rejected = error.code == -1;
+    }
+    _expect(rejected, 'неверная статическая конфигурация была принята');
+    _expect(
+      fail.network.state == NetworkEngineState.uninitialized,
+      'неудачная статическая инициализация изменила состояние моста',
+    );
+    // Прямой режим после отказа конфигурации остаётся доступным.
+    fail.network.initialize();
+    _expect(
+      fail.network.state == NetworkEngineState.initialized,
+      'прямая инициализация после неудачной статической не выполнилась',
+    );
+  } finally {
+    fail.close();
+  }
+}
+
+Future<void> _runPeer(String path, {String? routesTemplate}) async {
   _peerPath = path;
   var bridge = GoBridge();
   bridge.initialize(path);
-  bridge.network.initialize();
+  // Профиль открывается до сетевой инициализации: NodeID для статической
+  // конфигурации существует только после открытия базы.
+  final profile = bridge.getLocalProfile();
+  if (routesTemplate == null) {
+    bridge.network.initialize();
+  } else {
+    final configuration = File(routesTemplate).readAsStringSync().replaceAll(
+      '"@LOCAL@"',
+      '"${profile.id}"',
+    );
+    bridge.network.initializeWithRoutes(configuration);
+  }
   await for (final line
       in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
     final request = jsonDecode(line) as Map<String, dynamic>;
@@ -687,6 +755,22 @@ void _expect(bool condition, String reason) {
 void _invalidAbiArguments() {
   final library = DynamicLibrary.open(
     Platform.environment['SENTINEL_CORE_LIBRARY']!,
+  );
+  final initRoutes = library.lookupFunction<
+    Int32 Function(Pointer<Uint8>, Int32),
+    int Function(Pointer<Uint8>, int)
+  >('NetworkInitializeWithRoutes');
+  _expect(
+    initRoutes(nullptr, 0) == -1,
+    'NetworkInitializeWithRoutes принял пустую конфигурацию',
+  );
+  _expect(
+    initRoutes(nullptr, 5) == -1,
+    'NetworkInitializeWithRoutes принял nil-указатель с ненулевой длиной',
+  );
+  _expect(
+    initRoutes(nullptr, 16385) == -1,
+    'NetworkInitializeWithRoutes принял превышенную длину',
   );
   final start = library
       .lookupFunction<

@@ -58,13 +58,16 @@ typedef _ResultNative = Int32 Function(Uint64, Uint64, Pointer<Uint8>, Int32);
 typedef _ResultDart = int Function(int, int, Pointer<Uint8>, int);
 typedef _TextNative = Int32 Function(Pointer<Pointer<Utf8>>);
 typedef _TextDart = int Function(Pointer<Pointer<Utf8>>);
+typedef _InitRoutesNative = Int32 Function(Pointer<Uint8>, Int32);
+typedef _InitRoutesDart = int Function(Pointer<Uint8>, int);
 typedef _FreeNative = Void Function(Pointer<Void>);
 typedef _FreeDart = void Function(Pointer<Void>);
 
 /// Typed Dart side of the Go network C ABI. Packet bytes stay opaque here.
 final class NetworkBridge implements NetworkClient {
   NetworkBridge(DynamicLibrary library)
-    : _initialize = library.lookupFunction<_NoArgNative, _NoArgDart>(
+    : _library = library,
+      _initialize = library.lookupFunction<_NoArgNative, _NoArgDart>(
         'NetworkInitialize',
       ),
       _start = library.lookupFunction<_StartNative, _StartDart>('NetworkStart'),
@@ -86,6 +89,7 @@ final class NetworkBridge implements NetworkClient {
       ),
       _free = library.lookupFunction<_FreeNative, _FreeDart>('NetworkFree');
 
+  final DynamicLibrary _library;
   final _NoArgDart _initialize;
   final _StartDart _start;
   final _NoArgDart _stop;
@@ -95,6 +99,13 @@ final class NetworkBridge implements NetworkClient {
   final _TextDart _neighbors;
   final _TextDart _lastError;
   final _FreeDart _free;
+
+  /// Точка входа статических маршрутов необязательна в старых библиотеках,
+  /// поэтому символ разрешается при первом вызове, а отсутствие символа
+  /// остаётся видимым только этому вызывающему.
+  _InitRoutesDart? _initializeWithRoutes;
+
+  static const _initializeWithRoutesSymbol = 'NetworkInitializeWithRoutes';
 
   NetworkEngineState _state = NetworkEngineState.uninitialized;
   @override
@@ -111,6 +122,33 @@ final class NetworkBridge implements NetworkClient {
     _check(_initialize(), 'initialize');
     if (_state == NetworkEngineState.uninitialized) {
       _state = NetworkEngineState.initialized;
+    }
+  }
+
+  /// Создаёт Engine со статической таблицей маршрутов из JSON UTF-8
+  /// конфигурации. Байты копируются Go до возврата вызова. Ненулевые коды
+  /// следуют контракту статического ABI: -1 неверные аргументы или
+  /// конфигурация, -2 БД не открыта, -3 движок уже существует, -6
+  /// внутренняя ошибка. Успех переводит состояние в `initialized`, как и
+  /// обычный `initialize`; отказ состояние не меняет.
+  void initializeWithRoutes(String configuration) {
+    final call =
+        _initializeWithRoutes ??=
+            _library.lookupFunction<_InitRoutesNative, _InitRoutesDart>(
+              _initializeWithRoutesSymbol,
+            );
+    final bytes = utf8.encode(configuration);
+    final pointer = bytes.isEmpty ? nullptr : malloc<Uint8>(bytes.length);
+    if (pointer != nullptr) {
+      pointer.asTypedList(bytes.length).setAll(0, bytes);
+    }
+    try {
+      _check(call(pointer, bytes.length), 'initializeWithRoutes');
+      if (_state == NetworkEngineState.uninitialized) {
+        _state = NetworkEngineState.initialized;
+      }
+    } finally {
+      if (pointer != nullptr) malloc.free(pointer);
     }
   }
 

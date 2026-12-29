@@ -52,7 +52,8 @@ API в `GoBridge.network` (`mobile/lib/core/network_bridge.dart`). Это
 
 | Функция | Назначение |
 | --- | --- |
-| `int32_t NetworkInitialize(void)` | Создаёт Engine и очередь при открытой БД. |
+| `int32_t NetworkInitialize(void)` | Создаёт прямой Engine и очередь при открытой БД. |
+| `int32_t NetworkInitializeWithRoutes(unsigned char *config, int32_t configLen)` | Создаёт Engine со статической таблицей маршрутов из JSON-конфигурации; прямой вход не меняет. |
 | `int32_t NetworkStart(uint64_t *session)` | Запускает Engine, выдаёт новый номер сеанса, ставит START. |
 | `int32_t NetworkStop(void)` | Идемпотентно останавливает Engine, ставит STOP. |
 | `int32_t NetworkEmitEvent(uint64_t session, int32_t type, char *connection, int32_t connectionLen, unsigned char *data, int32_t dataLen, char *failure, int32_t failureLen)` | Входящее событие платформы. |
@@ -83,6 +84,42 @@ API в `GoBridge.network` (`mobile/lib/core/network_bridge.dart`). Это
 принадлежат вызывающему и освобождаются через `NetworkFree`, включая
 ошибочные пути; Dart делает это в `finally`. Входные байты копируются в Go
 до возврата функции. Go-указатели через ABI не передаются.
+
+## Статическая конфигурация маршрутов
+
+`NetworkInitializeWithRoutes` принимает JSON в UTF-8 (1–16384 байта) и
+создаёт Engine со статической таблицей. Конфигурация локальна для процесса:
+она не сохраняется в SQLite и не заменяет идентичность. Формат:
+
+```json
+{
+  "version": 1,
+  "localNodeId": "<64 hex-символа>",
+  "routes": [
+    {"destination": "<64 hex-символа>", "nextHop": "<64 hex-символа>", "hopLimit": 2}
+  ]
+}
+```
+
+Go проверяет всё до создания Engine: ровно версию `1`, отсутствие
+неизвестных полей и данных после объекта, от 1 до 64 маршрутов без
+повторяющихся destination, NodeID из 64 hex-символов любого регистра без
+нулевых значений, `hopLimit` от 1 до `protocol.MaxHopLimit` (16),
+`localNodeId` совпадает с профилем открытой БД, destination и nextHop не
+равны локальному узлу. Отсутствие nextHop среди текущих соседей допустимо:
+HELLO мог ещё не пройти. Отдельные коды входа: `0` создан, `-1` неверные
+указатель/длина или значения конфигурации, `-2` БД не открыта, `-3` Engine
+уже существует, включая остановленный, `-6` ошибка чтения профиля или
+создания Engine. После неуспеха состояние bridge не меняется: повторная
+настройка требует штатного Shutdown и нового открытия БД.
+
+Существующий `NetworkInitialize()` сохраняет поведение: после статической
+инициализации он возвращает успех, не заменяя маршрутизированный Engine. Это
+позволяет текущему вызову из `AuroraNetworkRepository.raw` работать без
+изменений после предварительной статической инициализации. Dart-вызов
+`NetworkBridge.initializeWithRoutes` разрешает символ при первом обращении,
+поэтому обычный запуск не зависит от наличия символа в старой библиотеке.
+Формат стенда и запуск приложения описаны в [static-mesh-chat.md](static-mesh-chat.md).
 
 ## Очередь, порядок и ошибки
 

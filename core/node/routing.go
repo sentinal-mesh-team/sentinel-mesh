@@ -1,12 +1,18 @@
 package node
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/identity"
 	"github.com/sentinal-mesh-team/sentinel-mesh/core/protocol"
 )
+
+// formatID печатает NodeID строчными hex-символами: тексты ошибок уходят
+// через C ABI в Dart и обязаны оставаться валидным UTF-8 даже для сырых
+// 32-байтовых идентификаторов.
+func formatID(id identity.NodeID) string { return hex.EncodeToString(id[:]) }
 
 var (
 	ErrNoRoute           = errors.New("no static route to destination")
@@ -32,10 +38,10 @@ func copyRoutes(routes map[identity.NodeID]Route) (map[identity.NodeID]Route, er
 	copied := make(map[identity.NodeID]Route, len(routes))
 	for destination, route := range routes {
 		if !destination.Valid() || !route.NextHop.Valid() {
-			return nil, fmt.Errorf("invalid route IDs for %s", destination)
+			return nil, fmt.Errorf("invalid route IDs for %s", formatID(destination))
 		}
 		if route.HopLimit < 1 || route.HopLimit > protocol.MaxHopLimit {
-			return nil, fmt.Errorf("invalid hop limit %d for %s", route.HopLimit, destination)
+			return nil, fmt.Errorf("invalid hop limit %d for %s", route.HopLimit, formatID(destination))
 		}
 		copied[destination] = route
 	}

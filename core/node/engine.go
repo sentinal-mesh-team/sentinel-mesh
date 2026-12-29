@@ -265,7 +265,7 @@ func (e *Engine) received(ctx context.Context, connection transport.ConnectionID
 		return
 	}
 	if packet.Origin != link.id && !routeAllowsPeer(e.routes, link.id, packet.Origin) {
-		e.record(fmt.Errorf("%w: origin %s is not the link peer", ErrUnknownLink, packet.Origin))
+		e.record(fmt.Errorf("%w: origin %s is not the link peer", ErrUnknownLink, formatID(packet.Origin)))
 		return
 	}
 	if packet.Destination == localID {
@@ -310,20 +310,20 @@ func (e *Engine) forward(
 	}
 	route, known := e.routes[packet.Destination]
 	if !known {
-		e.record(fmt.Errorf("%w: %s", ErrNoRoute, packet.Destination))
+		e.record(fmt.Errorf("%w: %s", ErrNoRoute, formatID(packet.Destination)))
 		return
 	}
 	if route.NextHop == peer {
-		e.record(fmt.Errorf("%w: %s via %s", ErrRoutingLoop, packet.Destination, peer))
+		e.record(fmt.Errorf("%w: %s via %s", ErrRoutingLoop, formatID(packet.Destination), formatID(peer)))
 		return
 	}
 	if packet.HopLimit <= 1 {
-		e.record(fmt.Errorf("%w: %s", ErrHopLimitExhausted, packet.Destination))
+		e.record(fmt.Errorf("%w: %s", ErrHopLimitExhausted, formatID(packet.Destination)))
 		return
 	}
 	connection, known := e.LinkFor(route.NextHop)
 	if !known {
-		e.record(fmt.Errorf("%w: next hop %s is not a neighbour", ErrNoNeighborLink, route.NextHop))
+		e.record(fmt.Errorf("%w: next hop %s is not a neighbour", ErrNoNeighborLink, formatID(route.NextHop)))
 		return
 	}
 	transit := protocol.Packet{
@@ -429,7 +429,7 @@ func (e *Engine) data(
 		ack.HopLimit = hopLimit
 		return ack, nil
 	}); err != nil {
-		e.record(fmt.Errorf("send ACK to %s: %w", packet.Origin, err))
+		e.record(fmt.Errorf("send ACK to %s: %w", formatID(packet.Origin), err))
 	}
 }
 
@@ -451,7 +451,7 @@ func (e *Engine) sendRouted(
 	}
 	connection, known := e.LinkFor(nextHop)
 	if !known {
-		return fmt.Errorf("%w: %s", ErrNoNeighborLink, nextHop)
+		return fmt.Errorf("%w: %s", ErrNoNeighborLink, formatID(nextHop))
 	}
 	frame, err := protocol.Encode(packet)
 	if err != nil {

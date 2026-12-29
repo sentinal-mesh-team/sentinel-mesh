@@ -68,6 +68,50 @@ func NetworkInitialize() C.int32_t {
 	return netOK
 }
 
+// NetworkInitializeWithRoutes создаёт Engine со статической таблицей
+// маршрутов. Сначала конфигурация проверяется целиком; Engine и адаптер
+// публикуются только при успехе, поэтому отклонённая конфигурация не меняет
+// состояние bridge. Другая таблица требует штатного Shutdown.
+//
+//export NetworkInitializeWithRoutes
+func NetworkInitializeWithRoutes(config *C.uchar, configLen C.int32_t) C.int32_t {
+	data, ok := inputBytes(unsafe.Pointer(config), configLen, networkConfigMaxBytes)
+	if !ok {
+		return netInvalid
+	}
+	return C.int32_t(initializeNetworkWithRoutes(data))
+}
+
+// initializeNetworkWithRoutes — тело статической точки входа, доступное
+// тестам пакета без cgo.
+func initializeNetworkWithRoutes(data []byte) int32 {
+	if len(data) == 0 || len(data) > networkConfigMaxBytes {
+		return netInvalid
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if database == nil {
+		return netUninitialized
+	}
+	if network != nil {
+		return netState
+	}
+	routes, err := staticNetworkRoutes(data)
+	if err != nil {
+		if errors.Is(err, errNetworkProfileRead) {
+			return netInternal
+		}
+		return netInvalid
+	}
+	adapter := ffitransport.New()
+	engine, err := node.NewWithRoutes(database, database, adapter, routes)
+	if err != nil {
+		return netInternal
+	}
+	network, link = engine, adapter
+	return netOK
+}
+
 //export NetworkStart
 func NetworkStart(session *C.uint64_t) C.int32_t {
 	if session == nil {

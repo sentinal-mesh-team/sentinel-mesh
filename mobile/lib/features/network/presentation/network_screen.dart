@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../app/providers.dart';
 import '../../../domain/models/chat_conversation.dart';
+import '../../../domain/models/identity.dart';
 import '../../../domain/models/network_snapshot.dart';
 import '../../../presentation/adaptive_layout.dart';
 import '../../../presentation/material.dart';
@@ -158,6 +159,84 @@ class NetworkScreen extends ConsumerWidget {
             ),
         _SavedConversations(
           neighborIds: {for (final peer in discovered) peer.id.value},
+        ),
+        const SectionTitle('Диалог по NodeID'),
+        const SurfaceCard(child: _NodeDialogOpener()),
+      ],
+    );
+  }
+}
+
+/// Ручная адресация известного участника, который ещё не является прямым
+/// соседом: ввод нормализуется через NodeId и открывает существующий маршрут
+/// чата. Список реальных соседей это действие не меняет.
+final class _NodeDialogOpener extends ConsumerStatefulWidget {
+  const _NodeDialogOpener();
+
+  @override
+  ConsumerState<_NodeDialogOpener> createState() => _NodeDialogOpenerState();
+}
+
+final class _NodeDialogOpenerState extends ConsumerState<_NodeDialogOpener> {
+  final _input = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  void _open() {
+    final profileState = ref.read(localProfileProvider);
+    final profile = profileState.asData?.value;
+    final NodeId id;
+    try {
+      id = NodeId(_input.text);
+    } on FormatException catch (formatError) {
+      setState(() => _error = formatError.message);
+      return;
+    }
+    if (RegExp(r'^0+$').hasMatch(id.value)) {
+      setState(() => _error = 'Нулевой NodeID не адресует участника сети');
+      return;
+    }
+    // Без загруженного профиля нельзя отличить чужой NodeID от собственного:
+    // переход блокируется с понятным состоянием формы вместо обхода проверки.
+    if (profile == null) {
+      setState(
+        () => _error = profileState.isLoading
+            ? 'Профиль устройства ещё загружаются, повторите попытку'
+            : 'Профиль устройства недоступен, повторите попытку',
+      );
+      return;
+    }
+    if (profile.id == id) {
+      setState(() => _error = 'Это ваш собственный NodeID');
+      return;
+    }
+    setState(() => _error = null);
+    context.go('/network/chat/${id.value}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _input,
+          decoration: InputDecoration(
+            labelText: 'NodeID',
+            hintText: '64 hex-символа',
+            errorText: _error,
+          ),
+          onSubmitted: (_) => _open(),
+        ),
+        TextButton.icon(
+          onPressed: _open,
+          icon: const Icon(Icons.forum_outlined),
+          label: const Text('Открыть диалог по NodeID'),
         ),
       ],
     );

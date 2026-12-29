@@ -71,15 +71,15 @@ func (e *Engine) enqueueTransitData(
 ) {
 	route, known := e.routes[packet.Destination]
 	if !known {
-		e.record(fmt.Errorf("%w: %s", ErrNoRoute, packet.Destination))
+		e.record(fmt.Errorf("%w: %s", ErrNoRoute, formatID(packet.Destination)))
 		return
 	}
 	if route.NextHop == peer {
-		e.record(fmt.Errorf("%w: %s via %s", ErrRoutingLoop, packet.Destination, peer))
+		e.record(fmt.Errorf("%w: %s via %s", ErrRoutingLoop, formatID(packet.Destination), formatID(peer)))
 		return
 	}
 	if packet.HopLimit <= 1 {
-		e.record(fmt.Errorf("%w: %s", ErrHopLimitExhausted, packet.Destination))
+		e.record(fmt.Errorf("%w: %s", ErrHopLimitExhausted, formatID(packet.Destination)))
 		return
 	}
 	if _, _, err := e.transit.EnqueueForForwarding(ctx, repository.TransitMessage{
@@ -130,7 +130,7 @@ func (e *Engine) unloadTo(ctx context.Context, destination identity.NodeID) {
 	for {
 		batch, err := e.transit.ReadyForForwarding(ctx, destination, cursor, transitBatchSize)
 		if err != nil {
-			e.record(fmt.Errorf("read transit queue for %s: %w", destination, err))
+			e.record(fmt.Errorf("read transit queue for %s: %w", formatID(destination), err))
 			return
 		}
 		if len(batch) == 0 {
@@ -142,12 +142,12 @@ func (e *Engine) unloadTo(ctx context.Context, destination identity.NodeID) {
 			// отправлялась предыдущая.
 			entry, ready, err := e.transit.ReadyEntry(ctx, destination, stale.Seq)
 			if err != nil {
-				e.record(fmt.Errorf("re-read transit queue for %s: %w", destination, err))
+				e.record(fmt.Errorf("re-read transit queue for %s: %w", formatID(destination), err))
 				return
 			}
 			if route.NextHop == entry.Meta.PrevNode {
 				e.record(fmt.Errorf("%w: %s via %s",
-					ErrRoutingLoop, destination, entry.Meta.PrevNode))
+					ErrRoutingLoop, formatID(destination), formatID(entry.Meta.PrevNode)))
 			} else if ready {
 				if err := sendPreparedTransit(ctx, e.transport, connection, entry); err != nil {
 					e.record(fmt.Errorf("send queued DATA on %q: %w", connection, err))
